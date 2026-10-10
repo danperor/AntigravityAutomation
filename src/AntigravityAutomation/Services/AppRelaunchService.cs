@@ -206,10 +206,7 @@ public sealed class AppRelaunchService : IAppRelaunchService
     /// <inheritdoc />
     public async Task<int?> LaunchWithDebugPortAsync(AppTargetProfile profile, CancellationToken cancellationToken)
     {
-        if (profile is null)
-        {
-            throw new ArgumentNullException(nameof(profile));
-        }
+        ArgumentNullException.ThrowIfNull(profile);
         if (!File.Exists(profile.ExePath))
         {
             throw new FileNotFoundException("找不到目标应用可执行文件", profile.ExePath);

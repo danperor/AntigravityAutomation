@@ -42,6 +42,42 @@ public partial class ClaudeSchedulerWindow : Window
         _viewModel.SetPresetCountdown(0, 0, 10);
     }
 
+    private void PresetKimiSession_Click(object sender, RoutedEventArgs e)
+    {
+        _viewModel.SetPresetCommand("2");
+    }
+
+    private void PresetKimiOnce_Click(object sender, RoutedEventArgs e)
+    {
+        _viewModel.SetPresetCommand("1");
+    }
+
+    private void PresetContinue_Click(object sender, RoutedEventArgs e)
+    {
+        _viewModel.SetPresetCommand("继续");
+    }
+
+    private void OpenLogDirButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var logDir = System.IO.Path.Combine(System.AppContext.BaseDirectory, "logs");
+            if (!System.IO.Directory.Exists(logDir))
+            {
+                System.IO.Directory.CreateDirectory(logDir);
+            }
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = logDir,
+                UseShellExecute = true
+            });
+        }
+        catch (System.Exception ex)
+        {
+            MessageBox.Show($"无法打开日志目录: {ex.Message}", "打开日志", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
     private void CloseButton_Click(object sender, RoutedEventArgs e)
     {
         Close();

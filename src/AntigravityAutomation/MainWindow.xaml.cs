@@ -26,6 +26,8 @@ public partial class MainWindow : Window
     private readonly ITrayService? _trayService;
     private readonly ClaudeSchedulerViewModel? _claudeSchedulerViewModel;
     private readonly IClaudeSchedulerService? _claudeSchedulerService;
+    private readonly IGlobalHotkeyService? _globalHotkeyService;
+    private readonly IKimiTerminalWatcherService? _kimiTerminalWatcherService;
     private ClaudeSchedulerWindow? _claudeWindow;
 
     /// <summary>
@@ -51,16 +53,29 @@ public partial class MainWindow : Window
         MainViewModel viewModel,
         ITrayService trayService,
         ClaudeSchedulerViewModel claudeSchedulerViewModel,
-        IClaudeSchedulerService claudeSchedulerService) : this()
+        IClaudeSchedulerService claudeSchedulerService,
+        IGlobalHotkeyService globalHotkeyService,
+        IKimiTerminalWatcherService kimiTerminalWatcherService) : this()
     {
         _trayService = trayService;
         _claudeSchedulerViewModel = claudeSchedulerViewModel;
         _claudeSchedulerService = claudeSchedulerService;
+        _globalHotkeyService = globalHotkeyService;
+        _kimiTerminalWatcherService = kimiTerminalWatcherService;
         InitializeViewModel(viewModel);
 
         Loaded += (_, _) =>
         {
             _trayService?.Initialize(this, OpenClaudeSchedulerWindow);
+
+            // 注册全局热键 Ctrl + Alt + A：任何窗口下一键激活 Kimi 并执行审批
+            _globalHotkeyService?.Register(this, async () =>
+            {
+                if (_kimiTerminalWatcherService != null)
+                {
+                    await _kimiTerminalWatcherService.QuickApproveAsync();
+                }
+            });
         };
     }
 
@@ -144,6 +159,30 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
+    /// "打开日志目录"按钮点击事件。直接打开本地 logs 文件夹，方便用户查看 automation.log 与 approvals.jsonl。
+    /// </summary>
+    private void OpenLogDirButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var logDir = System.IO.Path.Combine(AppContext.BaseDirectory, "logs");
+            if (!System.IO.Directory.Exists(logDir))
+            {
+                System.IO.Directory.CreateDirectory(logDir);
+            }
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = logDir,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"无法打开日志目录: {ex.Message}", "打开日志", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    /// <summary>
     /// "清空日志"按钮点击事件。清空 ViewModel.LogEntries 集合中所有日志条目，
     /// 便于用户在长时间运行后清理历史日志、聚焦最新输出。
     /// </summary>
@@ -209,6 +248,7 @@ public partial class MainWindow : Window
             }
         }
 
+        _globalHotkeyService?.Unregister();
         base.OnClosing(e);
     }
 

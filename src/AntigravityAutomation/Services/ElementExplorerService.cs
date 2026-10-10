@@ -95,7 +95,7 @@ public sealed class ElementExplorerService : IElementExplorerService
             _loggingService.LogInfo($"准备启动 Antigravity IDE 进行界面元素探索，可执行文件路径：{appPath}", step);
 
             // 1. 启动 Electron 并通过 CDP 连接获取主窗口页面。
-            var window = await LaunchElectronViaCdpAsync(appPath, cancellationToken, step);
+            var window = await LaunchElectronViaCdpAsync(appPath, step, cancellationToken);
 
             // 2. 等待窗口 DOM 加载完成，确保元素已渲染。
             cancellationToken.ThrowIfCancellationRequested();
@@ -251,10 +251,10 @@ public sealed class ElementExplorerService : IElementExplorerService
     /// 独立实现启动逻辑：选择空闲端口→启动进程→等待 CDP 端点→ConnectOverCDP→获取首窗口。
     /// </summary>
     /// <param name="appPath">Electron 可执行文件路径。</param>
-    /// <param name="cancellationToken">取消令牌。</param>
     /// <param name="step">日志步骤名。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>主窗口页面。</returns>
-    private async Task<IPage> LaunchElectronViaCdpAsync(string appPath, CancellationToken cancellationToken, string step)
+    private async Task<IPage> LaunchElectronViaCdpAsync(string appPath, string step, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -337,7 +337,7 @@ public sealed class ElementExplorerService : IElementExplorerService
     /// <param name="client">用于探测的 HttpClient。</param>
     /// <param name="cdpVersionUrl">CDP /json/version 端点 URL。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    private async Task WaitForCdpEndpointAsync(HttpClient client, string cdpVersionUrl, CancellationToken cancellationToken)
+    private static async Task WaitForCdpEndpointAsync(HttpClient client, string cdpVersionUrl, CancellationToken cancellationToken)
     {
         const int maxAttempts = 60;
         const int delayMs = 500;

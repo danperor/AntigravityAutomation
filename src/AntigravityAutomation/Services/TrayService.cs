@@ -6,6 +6,10 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
 using System.Windows.Media;
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.UI.Shell;
+using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace AntigravityAutomation.Services;
 
@@ -35,17 +39,22 @@ public sealed class TrayService : ITrayService
     private const int WM_LBUTTONDBLCLK = 0x0203;
 
     private readonly IClaudeSchedulerService _schedulerService;
+    private readonly IKimiTerminalWatcherService _kimiWatcherService;
     private Window? _mainWindow;
     private Action? _openClaudeSchedulerAction;
     private IntPtr _hwnd;
     private HwndSource? _hwndSource;
-    private IntPtr _hIcon = IntPtr.Zero;
+    private DestroyIconSafeHandle? _iconHandle;
+    private HICON _hIcon = HICON.Null;
     private bool _isIconAdded;
     private ContextMenu? _trayContextMenu;
 
-    public TrayService(IClaudeSchedulerService schedulerService)
+    public TrayService(
+        IClaudeSchedulerService schedulerService,
+        IKimiTerminalWatcherService kimiWatcherService)
     {
         _schedulerService = schedulerService ?? throw new ArgumentNullException(nameof(schedulerService));
+        _kimiWatcherService = kimiWatcherService ?? throw new ArgumentNullException(nameof(kimiWatcherService));
 
         // 订阅调度器每秒倒计时更新，同步托盘 Tooltip
         _schedulerService.CountdownTick += OnSchedulerCountdownTick;
@@ -65,11 +74,15 @@ public sealed class TrayService : ITrayService
         var exePath = Environment.ProcessPath;
         if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
         {
-            _hIcon = ExtractIcon(IntPtr.Zero, exePath, 0);
+            _iconHandle = PInvoke.ExtractIcon(exePath, 0);
+            if (_iconHandle != null && !_iconHandle.IsInvalid)
+            {
+                _hIcon = (HICON)_iconHandle.DangerousGetHandle();
+            }
         }
-        if (_hIcon == IntPtr.Zero)
+        if (_hIcon.IsNull)
         {
-            _hIcon = LoadIcon(IntPtr.Zero, (IntPtr)IDI_APPLICATION);
+            _hIcon = PInvoke.LoadIcon(HINSTANCE.Null, PInvoke.IDI_APPLICATION);
         }
 
         // 构建深色主题托盘右键菜单
@@ -87,13 +100,13 @@ public sealed class TrayService : ITrayService
         }
 
         var data = CreateNotifyData();
-        data.uFlags = NIF_TIP;
-        data.szTip = tipText.Length > 120 ? tipText.Substring(0, 117) + "..." : tipText;
+        data.uFlags = NOTIFY_ICON_DATA_FLAGS.NIF_TIP;
+        data.szTip = tipText.Length > 120 ? string.Concat(tipText.AsSpan(0, 117), "...") : tipText;
 
-        Shell_NotifyIcon(NIM_MODIFY, ref data);
+        PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_MODIFY, in data);
     }
 
-    public void ShowNotification(string title, string message)
+    public void ShowNotification(string title, string message, bool isWarning = false)
     {
         if (!_isIconAdded || _hwnd == IntPtr.Zero)
         {
@@ -101,12 +114,12 @@ public sealed class TrayService : ITrayService
         }
 
         var data = CreateNotifyData();
-        data.uFlags = NIF_INFO;
-        data.szInfoTitle = title.Length > 60 ? title.Substring(0, 57) + "..." : title;
-        data.szInfo = message.Length > 250 ? message.Substring(0, 247) + "..." : message;
-        data.dwInfoFlags = NIIF_INFO;
+        data.uFlags = NOTIFY_ICON_DATA_FLAGS.NIF_INFO;
+        data.szInfoTitle = title.Length > 60 ? string.Concat(title.AsSpan(0, 57), "...") : title;
+        data.szInfo = message.Length > 250 ? string.Concat(message.AsSpan(0, 247), "...") : message;
+        data.dwInfoFlags = isWarning ? NOTIFY_ICON_INFOTIP_FLAGS.NIIF_WARNING : NOTIFY_ICON_INFOTIP_FLAGS.NIIF_INFO;
 
-        Shell_NotifyIcon(NIM_MODIFY, ref data);
+        PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_MODIFY, in data);
     }
 
     public void MinimizeToTray()
@@ -142,12 +155,12 @@ public sealed class TrayService : ITrayService
     private void AddNotifyIcon(string initialTip)
     {
         var data = CreateNotifyData();
-        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uFlags = NOTIFY_ICON_DATA_FLAGS.NIF_MESSAGE | NOTIFY_ICON_DATA_FLAGS.NIF_ICON | NOTIFY_ICON_DATA_FLAGS.NIF_TIP;
         data.uCallbackMessage = WM_TRAYICON;
         data.hIcon = _hIcon;
         data.szTip = initialTip;
 
-        _isIconAdded = Shell_NotifyIcon(NIM_ADD, ref data);
+        _isIconAdded = PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_ADD, in data);
     }
 
     private void RemoveNotifyIcon()
@@ -158,16 +171,16 @@ public sealed class TrayService : ITrayService
         }
 
         var data = CreateNotifyData();
-        Shell_NotifyIcon(NIM_DELETE, ref data);
+        PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_DELETE, in data);
         _isIconAdded = false;
     }
 
-    private NOTIFYICONDATA CreateNotifyData()
+    private NOTIFYICONDATAW CreateNotifyData()
     {
-        return new NOTIFYICONDATA
+        return new NOTIFYICONDATAW
         {
-            cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATA>(),
-            hWnd = _hwnd,
+            cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
+            hWnd = (HWND)_hwnd,
             uID = TRAY_ICON_ID,
             szTip = string.Empty,
             szInfo = string.Empty,
@@ -179,7 +192,7 @@ public sealed class TrayService : ITrayService
     {
         if (msg == (int)WM_TRAYICON)
         {
-            var eventType = (int)lParam;
+            var eventType = lParam.ToInt32();
             if (eventType == WM_LBUTTONDBLCLK || eventType == WM_LBUTTONUP)
             {
                 RestoreFromTray();
@@ -202,7 +215,7 @@ public sealed class TrayService : ITrayService
             return;
         }
 
-        SetForegroundWindow(_hwnd);
+        PInvoke.SetForegroundWindow((HWND)_hwnd);
         _trayContextMenu.Placement = PlacementMode.MousePoint;
         _trayContextMenu.IsOpen = true;
     }
@@ -222,7 +235,7 @@ public sealed class TrayService : ITrayService
         itemRestore.Click += (_, _) => RestoreFromTray();
         menu.Items.Add(itemRestore);
 
-        var itemClaude = new MenuItem { Header = "⏱️ 打开 CLI 终端定时调度器" };
+        var itemClaude = new MenuItem { Header = "⏱️ 打开 CLI 终端调度与智能审批" };
         itemClaude.Click += (_, _) =>
         {
             RestoreFromTray();
@@ -239,6 +252,22 @@ public sealed class TrayService : ITrayService
             ShowNotification("已取消定时", $"{toolName} 终端定时任务已中止。");
         };
         menu.Items.Add(itemCancel);
+
+        menu.Items.Add(new Separator());
+
+        var itemKimiSession = new MenuItem { Header = "⚡ 快速批准 Kimi (选项 2: 会话)" };
+        itemKimiSession.Click += async (_, _) =>
+        {
+            await _kimiWatcherService.QuickApproveAsync(null, 2);
+        };
+        menu.Items.Add(itemKimiSession);
+
+        var itemKimiOnce = new MenuItem { Header = "⚡ 快速批准 Kimi (选项 1: 单次)" };
+        itemKimiOnce.Click += async (_, _) =>
+        {
+            await _kimiWatcherService.QuickApproveAsync(null, 1);
+        };
+        menu.Items.Add(itemKimiOnce);
 
         menu.Items.Add(new Separator());
 
@@ -279,47 +308,7 @@ public sealed class TrayService : ITrayService
         _schedulerService.CountdownTick -= OnSchedulerCountdownTick;
         _schedulerService.ExecutionCompleted -= OnSchedulerExecutionCompleted;
         RemoveNotifyIcon();
+        _iconHandle?.Dispose();
         _hwndSource?.RemoveHook(WndProc);
     }
-
-    #region Win32 P/Invoke
-
-    private const int IDI_APPLICATION = 32512;
-
-    [DllImport("shell32.dll", CharSet = CharSet.Auto)]
-    private static extern IntPtr ExtractIcon(IntPtr hInst, string lpszExeFileName, int nIconIndex);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr LoadIcon(IntPtr hInstance, IntPtr lpIconName);
-
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool Shell_NotifyIcon(uint dwMessage, ref NOTIFYICONDATA lpData);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct NOTIFYICONDATA
-    {
-        public uint cbSize;
-        public IntPtr hWnd;
-        public uint uID;
-        public uint uFlags;
-        public uint uCallbackMessage;
-        public IntPtr hIcon;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
-        public string szTip;
-        public uint dwState;
-        public uint dwStateMask;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
-        public string szInfo;
-        public uint uTimeoutOrVersion;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
-        public string szInfoTitle;
-        public uint dwInfoFlags;
-        public Guid guidItem;
-        public IntPtr hBalloonIcon;
-    }
-
-    #endregion
 }

@@ -47,17 +47,25 @@ public partial class App : System.Windows.Application
         // 解析日志服务（单例），OnExit 时显式释放。
         _loggingService = _serviceProvider.GetRequiredService<ILoggingService>();
 
-        // 解析主视图模型（其构造函数注入三个服务）。
+        // 解析主视图模型（其构造函数注入服务）。
         var mainViewModel = _serviceProvider.GetRequiredService<MainViewModel>();
         var trayService = _serviceProvider.GetRequiredService<ITrayService>();
         var claudeVm = _serviceProvider.GetRequiredService<ClaudeSchedulerViewModel>();
         var schedulerService = _serviceProvider.GetRequiredService<IClaudeSchedulerService>();
+        var hotkeyService = _serviceProvider.GetRequiredService<IGlobalHotkeyService>();
+        var kimiWatcherService = _serviceProvider.GetRequiredService<IKimiTerminalWatcherService>();
 
         // 记入启动日志，便于确认界面层装配完成。
         _loggingService.LogInfo("Antigravity IDE 自动化工具启动完成，界面层已装配就绪");
 
         // 创建主窗口注入 ViewModel 并显示。
-        var mainWindow = new MainWindow(mainViewModel, trayService, claudeVm, schedulerService);
+        var mainWindow = new MainWindow(
+            mainViewModel,
+            trayService,
+            claudeVm,
+            schedulerService,
+            hotkeyService,
+            kimiWatcherService);
         MainWindow = mainWindow;
         mainWindow.Show();
     }
@@ -106,11 +114,14 @@ public partial class App : System.Windows.Application
         // 审批审计服务：单例，监控服务写入、界面启动时读取历史共用同一实例。
         services.AddSingleton<IApprovalAuditService, ApprovalAuditService>();
 
-        // 终端探测与 Claude 定时调度服务
+        // 终端探测与定时调度、Kimi打断智能审批服务
         services.AddSingleton<ITerminalFinderService, TerminalFinderService>();
         services.AddSingleton<ITerminalInjectionService, TerminalInjectionService>();
         services.AddSingleton<IClaudeSchedulerService, ClaudeSchedulerService>();
+        services.AddSingleton<IKimiTerminalWatcherService, KimiTerminalWatcherService>();
+        services.AddSingleton<IGlobalHotkeyService, GlobalHotkeyService>();
         services.AddSingleton<ITrayService, TrayService>();
+        services.AddSingleton<INotificationService, NotificationService>();
         services.AddSingleton<ClaudeSchedulerViewModel>();
 
         // 主视图模型：单例，整个应用生命周期共享一个 ViewModel 实例。
@@ -125,13 +136,14 @@ public partial class App : System.Windows.Application
     {
         try
         {
-            // 确保 logs 目录存在，避免首次启动时文件 Sink 写入失败。
-            Directory.CreateDirectory("logs");
+            var logDir = Path.Combine(AppContext.BaseDirectory, "logs");
+            Directory.CreateDirectory(logDir);
+            var logPath = Path.Combine(logDir, "antigravity-.log");
 
             Log.Logger = new LoggerConfiguration()
                 .MinimumLevel.Debug()
                 .WriteTo.Async(a => a.File(
-                    path: "logs/antigravity-.log",
+                    path: logPath,
                     rollingInterval: RollingInterval.Day,
                     outputTemplate:
                         "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff}] [{Level:u3}] {Message:lj}{NewLine}{Exception}"))

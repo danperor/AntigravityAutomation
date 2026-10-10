@@ -26,7 +26,8 @@ public interface ITrayService : IDisposable
     /// </summary>
     /// <param name="title">标题。</param>
     /// <param name="message">内容。</param>
-    void ShowNotification(string title, string message);
+    /// <param name="isWarning">是否为警告级别通知（显示黄色警告图标与警告音）。</param>
+    void ShowNotification(string title, string message, bool isWarning = false);
 
     /// <summary>
     /// 将主窗口最小化并隐藏至托盘。

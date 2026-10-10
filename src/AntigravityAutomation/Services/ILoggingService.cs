@@ -17,23 +17,23 @@ public interface ILoggingService
     /// 记录一条 INFO 级别日志。
     /// </summary>
     /// <param name="message">人类可读的描述性消息，须标注"是什么"与"在做什么"。</param>
-    /// <param name="step">当前自动化步骤名（如"启动应用"），可为空表示非步骤日志。</param>
-    void LogInfo(string message, string? step = null);
+    /// <param name="stepName">当前自动化步骤名（如"启动应用"），可为空表示非步骤日志。</param>
+    void LogInfo(string message, string? stepName = null);
 
     /// <summary>
     /// 记录一条 WARN 级别日志。
     /// </summary>
     /// <param name="message">人类可读的描述性消息，说明告警对象与原因。</param>
-    /// <param name="step">当前自动化步骤名，可为空。</param>
-    void LogWarning(string message, string? step = null);
+    /// <param name="stepName">当前自动化步骤名，可为空。</param>
+    void LogWarning(string message, string? stepName = null);
 
     /// <summary>
     /// 记录一条 ERROR 级别日志。
     /// </summary>
     /// <param name="message">人类可读的描述性消息，说明错误对象与失败原因。</param>
-    /// <param name="step">当前自动化步骤名，可为空。</param>
+    /// <param name="stepName">当前自动化步骤名，可为空。</param>
     /// <param name="ex">关联异常实例，可为空。实现应将其 ToString 追加到消息或单独字段。</param>
-    void LogError(string message, string? step = null, Exception? ex = null);
+    void LogError(string message, string? stepName = null, Exception? ex = null);
 
     /// <summary>
     /// 实时日志事件流。界面订阅此流即可获得后续所有 LogEntry 推送。
