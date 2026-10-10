@@ -16,10 +16,14 @@ namespace AntigravityAutomation.Models;
 /// 提取失败时为空字符串。</param>
 /// <param name="Clicked">是否成功点击选中交互行。</param>
 /// <param name="EnterSent">是否成功发送 Enter 键（页面引用缺失时为 false）。</param>
+/// <param name="IsBlocked">是否因命中敏感高危命令规则而被安全拦截。</param>
+/// <param name="BlockReason">安全拦截的原因或命中的规则说明。</param>
 public sealed record ApprovalRecord(
     DateTimeOffset Timestamp,
     string TargetName,
     string MatchedText,
     string RequestContent,
     bool Clicked,
-    bool EnterSent);
+    bool EnterSent,
+    bool IsBlocked = false,
+    string? BlockReason = null);

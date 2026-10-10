@@ -6,6 +6,10 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using AntigravityAutomation.Models;
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.System.Diagnostics.ToolHelp;
+using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace AntigravityAutomation.Services;
 
@@ -29,14 +33,14 @@ public sealed class TerminalFinderService : ITerminalFinderService
         var parentChildMap = BuildProcessParentMap();
 
         // 枚举系统中所有顶级可见窗口
-        EnumWindows((hwnd, lParam) =>
+        PInvoke.EnumWindows((HWND hwnd, LPARAM lParam) =>
         {
-            if (!IsWindowVisible(hwnd))
+            if (!PInvoke.IsWindowVisible(hwnd))
             {
                 return true;
             }
 
-            GetWindowThreadProcessId(hwnd, out var pid);
+            PInvoke.GetWindowThreadProcessId(hwnd, out var pid);
             if (pid <= 0)
             {
                 return true;
@@ -53,9 +57,16 @@ public sealed class TerminalFinderService : ITerminalFinderService
                 }
 
                 // 获取窗口标题
-                var sb = new StringBuilder(256);
-                GetWindowText(hwnd, sb, sb.Capacity);
-                var title = sb.ToString().Trim();
+                string title;
+                unsafe
+                {
+                    Span<char> buffer = stackalloc char[256];
+                    fixed (char* p = buffer)
+                    {
+                        int len = PInvoke.GetWindowText(hwnd, p, buffer.Length);
+                        title = len > 0 ? new string(p, 0, len).Trim() : string.Empty;
+                    }
+                }
 
                 // 排除没有标题或系统保留窗口
                 if (string.IsNullOrWhiteSpace(title) && procName != "WindowsTerminal")
@@ -113,7 +124,7 @@ public sealed class TerminalFinderService : ITerminalFinderService
                     ProcessId = (int)pid,
                     ProcessName = procName,
                     MainWindowTitle = string.IsNullOrWhiteSpace(title) ? procName : title,
-                    MainWindowHandle = hwnd,
+                    MainWindowHandle = (IntPtr)hwnd,
                     DetectedCliType = cliType,
                     DetectedCliName = cliName,
                     DetailDescription = detail
@@ -125,7 +136,7 @@ public sealed class TerminalFinderService : ITerminalFinderService
             }
 
             return true;
-        }, IntPtr.Zero);
+        }, 0);
 
         // 去重
         var uniqueList = result
@@ -158,30 +169,79 @@ public sealed class TerminalFinderService : ITerminalFinderService
 
     public void FlashWindow(IntPtr hwnd)
     {
-        if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+        var h = (HWND)hwnd;
+        if (hwnd == IntPtr.Zero || !PInvoke.IsWindow(h))
         {
             return;
         }
 
         // 短暂置顶激活以供肉眼确认
-        ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
+        PInvoke.ShowWindow(h, SHOW_WINDOW_CMD.SW_RESTORE);
+        PInvoke.SetForegroundWindow(h);
 
         // 闪烁窗口边框和任务栏图标 4 次
         var fInfo = new FLASHWINFO
         {
             cbSize = (uint)Marshal.SizeOf<FLASHWINFO>(),
-            hwnd = hwnd,
-            dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG,
+            hwnd = h,
+            dwFlags = FLASHWINFO_FLAGS.FLASHW_ALL | FLASHWINFO_FLAGS.FLASHW_TIMERNOFG,
             uCount = 4,
             dwTimeout = 0
         };
-        FlashWindowEx(ref fInfo);
+        PInvoke.FlashWindowEx(in fInfo);
+    }
+
+    public IReadOnlyList<int> FindConsoleProcessIds(int targetProcessId)
+    {
+        var result = new List<int>();
+        if (targetProcessId <= 0)
+        {
+            return result;
+        }
+
+        var parentChildMap = BuildProcessParentMap();
+
+        // 广度优先递归遍历目标进程的所有后代进程
+        var allDescendants = new List<ProcessInfoSnapshot>();
+        var queue = new Queue<int>();
+        queue.Enqueue(targetProcessId);
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            if (parentChildMap.TryGetValue(cur, out var children))
+            {
+                foreach (var child in children)
+                {
+                    allDescendants.Add(child);
+                    queue.Enqueue(child.ProcessId);
+                }
+            }
+        }
+
+        // 智能优先级排序：
+        // 1. 直接运行的 AI CLI 进程（kimi.exe、claude.exe）最高优先级
+        // 2. 宿主控制台 Shell（powershell.exe、pwsh.exe、cmd.exe）
+        // 3. node.exe 进程
+        // 4. 其他后代进程
+        // 5. 目标进程 targetProcessId 本身
+        var ordered = allDescendants
+            .OrderByDescending(p => p.ProcessName.Contains("kimi", StringComparison.OrdinalIgnoreCase) ||
+                                    p.ProcessName.Contains("claude", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(p => p.ProcessName.Contains("powershell", StringComparison.OrdinalIgnoreCase) ||
+                                   p.ProcessName.Contains("pwsh", StringComparison.OrdinalIgnoreCase) ||
+                                   p.ProcessName.Contains("cmd", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(p => p.ProcessName.Equals("node", StringComparison.OrdinalIgnoreCase))
+            .Select(p => p.ProcessId)
+            .ToList();
+
+        ordered.Add(targetProcessId);
+        return ordered.Distinct().ToList();
     }
 
     #region 进程树快照分析
 
-    private record ProcessInfoSnapshot(int ProcessId, int ParentId, string ProcessName);
+    private sealed record ProcessInfoSnapshot(int ProcessId, int ParentId, string ProcessName);
 
     /// <summary>
     /// 构建全系统进程的 父PID -> 子进程列表 映射表。
@@ -190,116 +250,44 @@ public sealed class TerminalFinderService : ITerminalFinderService
     private static Dictionary<int, List<ProcessInfoSnapshot>> BuildProcessParentMap()
     {
         var map = new Dictionary<int, List<ProcessInfoSnapshot>>();
-        var snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        var snapshot = PInvoke.CreateToolhelp32Snapshot(CREATE_TOOLHELP_SNAPSHOT_FLAGS.TH32CS_SNAPPROCESS, 0);
 
-        if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1))
+        if (snapshot.IsNull || (IntPtr)snapshot == new IntPtr(-1))
         {
             return map;
         }
 
         try
         {
-            var entry = new PROCESSENTRY32 { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32>() };
-            if (Process32First(snapshot, ref entry))
+            unsafe
             {
-                do
+                var entry = new PROCESSENTRY32W { dwSize = (uint)sizeof(PROCESSENTRY32W) };
+                if (PInvoke.Process32FirstW(snapshot, &entry))
                 {
-                    var pid = (int)entry.th32ProcessID;
-                    var parentId = (int)entry.th32ParentProcessID;
-                    var name = entry.szExeFile;
-
-                    if (!map.TryGetValue(parentId, out var list))
+                    do
                     {
-                        list = new List<ProcessInfoSnapshot>();
-                        map[parentId] = list;
-                    }
+                        var pid = (int)entry.th32ProcessID;
+                        var parentId = (int)entry.th32ParentProcessID;
+                        var name = entry.szExeFile.ToString();
 
-                    list.Add(new ProcessInfoSnapshot(pid, parentId, name));
-                } while (Process32Next(snapshot, ref entry));
+                        if (!map.TryGetValue(parentId, out var list))
+                        {
+                            list = new List<ProcessInfoSnapshot>();
+                            map[parentId] = list;
+                        }
+
+                        list.Add(new ProcessInfoSnapshot(pid, parentId, name));
+                    } while (PInvoke.Process32NextW(snapshot, &entry));
+                }
             }
         }
         finally
         {
-            CloseHandle(snapshot);
+            PInvoke.CloseHandle(snapshot);
         }
 
         return map;
     }
-
-    #endregion
-
-    #region Win32 P/Invoke
-
-    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern bool EnumWindows(EnumWindowsProc enumProc, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern bool IsWindowVisible(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool IsWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-    private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-    private const int SW_RESTORE = 9;
-
-    [DllImport("user32.dll")]
-    private static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FLASHWINFO
-    {
-        public uint cbSize;
-        public IntPtr hwnd;
-        public uint dwFlags;
-        public uint uCount;
-        public uint dwTimeout;
-    }
-
-    private const uint FLASHW_ALL = 3;
-    private const uint FLASHW_TIMERNOFG = 12;
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
-
-    private const uint TH32CS_SNAPPROCESS = 0x00000002;
-
-    [DllImport("kernel32.dll")]
-    private static extern bool CloseHandle(IntPtr hObject);
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-    private struct PROCESSENTRY32
-    {
-        public uint dwSize;
-        public uint cntUsage;
-        public uint th32ProcessID;
-        public IntPtr th32DefaultHeapID;
-        public uint th32ModuleID;
-        public uint cntThreads;
-        public uint th32ParentProcessID;
-        public int pcPriClassBase;
-        public uint dwFlags;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
-        public string szExeFile;
-    }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Auto)]
-    private static extern bool Process32First(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Auto)]
-    private static extern bool Process32Next(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
 
     #endregion
 }
