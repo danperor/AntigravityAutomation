@@ -55,6 +55,7 @@
 //   * 取消令牌触发：所有目标监控循环正常退出并记 INFO 日志。
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -62,6 +63,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Runtime.InteropServices;
 using AntigravityAutomation.Models;
 using Microsoft.Playwright;
 
@@ -87,7 +89,13 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     private static readonly TimeSpan ReconnectRetryDelay = TimeSpan.FromSeconds(2);
 
     // 检测到交互项并按 Enter 后的冷却等待，避免对同一弹窗重复触发。
-    private static readonly TimeSpan ConfirmCooldown = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan ConfirmCooldown = TimeSpan.FromMilliseconds(1500);
+
+    // 审批成功后针对该后台会话的 UI 状态消除防抖时间（给 React 足够时间消除蓝点并切换为运行中状态）。
+    private static readonly TimeSpan PostApprovalDebounce = TimeSpan.FromMilliseconds(1800);
+
+    // 未检测到审批项（假警报，如仅为生成结束提示）时的惩罚冷却，防止死循环频繁切入。
+    private static readonly TimeSpan FalseAlarmCooldown = TimeSpan.FromSeconds(8);
 
     // 目标应用未就绪（未启动/未开启调试端口）时的轮询重试间隔。
     private static readonly TimeSpan AppAvailabilityRetryDelay = TimeSpan.FromSeconds(5);
@@ -97,7 +105,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
 
     // 检测目标文本的 JS 函数体（参数 target 为待匹配文本，返回 bool）。
     // 通过 CDP Runtime.evaluate 以 (function(target){...})(jsonArg) 形式整体求值。
-    // 仅匹配可见且处于按钮/交互行容器中的选项，智能过滤掉聊天历史/代码块中的普通文本。
+    // 过滤掉带有 data-ag-safety-blocked 的高危已拦截节点，避免死循环。
     private const string DetectTargetTextBodyJs =
         "var lower = (target || '').toLowerCase();" +
         "function checkNode(node) {" +
@@ -106,6 +114,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             "if (!rawText || !rawText.toLowerCase().includes(lower)) return false;" +
             "var el = node.parentElement;" +
             "if (!el) return false;" +
+            "if (el.closest('[data-ag-safety-blocked]')) return false;" +
             "var isInsideCodeOrChat = el.closest('pre, code, .whitespace-pre-wrap, .rendered-markdown, .prose, .chat-markdown');" +
             "var isInsideButton = el.closest('button, [role=\"button\"], [role=\"option\"], [role=\"menuitem\"], .monaco-button, .monaco-list-row, .action-item, .quick-input-list-entry, .interactive-item');" +
             "if (isInsideCodeOrChat && !isInsideButton) return false;" +
@@ -135,15 +144,17 @@ public sealed class ElectronAutomationService : IElectronAutomationService
         "});" +
         "return foundInShadow;";
 
-    // 查找并点击目标交互行的 JS 函数体（参数 target 为待匹配文本）。
-    // 提取 DOM 路径、标签、Class、可见性、尺寸及外层容器 HTML 等诊断信息，
-    // 并在点击前从审批卡片祖先容器提取请求正文（contextText，供审批追溯），
-    // 点击选中最接近的可点击容器，返回 JSON 字符串结果。
-    private const string FindAndClickBodyJs =
+    // 查找并处理目标交互行的 JS 函数体（参数 target 为待匹配文本，blockedRules 为敏感命令数组）。
+    // 若匹配项命中了敏感命令规则，打上 data-ag-safety-blocked 标记，不执行点击，返回 isBlocked=true；
+    // 若未命中敏感规则，执行点击并返回 isBlocked=false, clicked=true。
+    private const string FindAndProcessApprovalBodyJs =
         "var lower = (target || '').toLowerCase();" +
+        "var blockedList = blockedRules || [];" +
         "var r = {" +
             "found: false," +
             "clicked: false," +
+            "isBlocked: false," +
+            "blockReason: ''," +
             "matchedText: ''," +
             "tag: ''," +
             "className: ''," +
@@ -170,10 +181,6 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             "}" +
             "return path.join(' > ');" +
         "}" +
-        // 审批追溯：从命中元素向上找"最小有效审批卡片"——第一个文本量显著超过按钮文本、
-        // 且剔除按钮行后仍剩实质内容的祖先容器（仅含按钮的容器继续向上找，
-        // 避免请求正文在按钮行上一级时漏提）。按钮行的最终剔除在 C# 侧二次完成。
-        // 必须在点击前调用——点击/确认后卡片可能从 DOM 消失。
         "function extractContext(el, btnText) {" +
             "var btnLower = (btnText || '').toLowerCase();" +
             "var skips = ['yes, allow this time','allow for this session','always allow','allow always','allow','deny','cancel','yes','no'];" +
@@ -185,7 +192,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             "}" +
             "var curr = el;" +
             "var minLen = (btnText || '').length + 15;" +
-            "for (var depth = 0; curr && depth < 8; depth++) {" +
+            "for (var depth = 0; depth < 8 && curr; depth++) {" +
                 "var raw = curr.innerText || curr.textContent || '';" +
                 "var oneLine = raw.replace(/\\s+/g, ' ').trim();" +
                 "if (oneLine.length > minLen) {" +
@@ -207,6 +214,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             "if (!rawText || !rawText.toLowerCase().includes(lower)) return null;" +
             "var el = node.parentElement;" +
             "if (!el) return null;" +
+            "if (el.closest('[data-ag-safety-blocked]')) return null;" +
             "var isInsideCodeOrChat = el.closest('pre, code, .whitespace-pre-wrap, .rendered-markdown, .prose, .chat-markdown');" +
             "var isInsideButton = el.closest('button, [role=\"button\"], [role=\"option\"], [role=\"menuitem\"], .monaco-button, .monaco-list-row, .action-item, .quick-input-list-entry, .interactive-item');" +
             "if (isInsideCodeOrChat && !isInsideButton) return null;" +
@@ -238,11 +246,53 @@ public sealed class ElectronAutomationService : IElectronAutomationService
                     "r.clickableTag = c.tagName || '';" +
                     "r.clickableClass = (typeof c.className === 'string' ? c.className : '') || '';" +
                     "r.outerHtmlSnippet = c.outerHTML ? c.outerHTML.substring(0, 240) : '';" +
-                    // 审批追溯：先提取请求正文（点击后卡片可能消失），再执行点击。
                     "try {" +
                         "r.contextText = extractContext(res.el, res.rawText);" +
                     "} catch (e) {" +
                         "r.contextText = '';" +
+                    "}" +
+                    "function matchRule(ctx, rule) {" +
+                        "if (!rule || !ctx) return false;" +
+                        "var trimmed = rule.trim().toLowerCase();" +
+                        "if (!trimmed) return false;" +
+                        "if (trimmed === 'format' || trimmed.indexOf('format') === 0) {" +
+                            "var isCodeOrToolFormat = /(?:dotnet|npm|pnpm|yarn|npx|cargo|rustfmt|ruff|black|clang|clang-format|terraform|git|go|gofmt|biome|uv|pip|pipenv|poetry|deno|bun|prettier|cmake-format|swiftformat|shfmt)\\s+(?:run\\s+)?(?:fmt|format)\\b/i.test(ctx) ||" +
+                                "/format-(?:table|list|wide|custom|hex|patch)\\b/i.test(ctx) ||" +
+                                "/(?:--format|-format|--output-format|-f\\s+format)\\b/i.test(ctx) ||" +
+                                "/(?:pattern|string|regex|find|grep|match|filter)\\s*['\"=:\\s]+format/i.test(ctx);" +
+                            "var isDiskFormat = /\\bformat\\s+([a-z]:|\\/fs:|\\/q\\b|\\/x\\b|\\/p:)/i.test(ctx) ||" +
+                                "/^\\s*format\\s+([a-z]:|\\/)/i.test(ctx) ||" +
+                                "/\\bformat\\s+(?:volume|disk)\\b/i.test(ctx);" +
+                            "if (isCodeOrToolFormat && !isDiskFormat) return false;" +
+                            "if (!isDiskFormat) return false;" +
+                            "return true;" +
+                        "}" +
+                        "if (/^[a-z0-9_-]+$/i.test(trimmed)) {" +
+                            "var re = new RegExp('\\\\b' + trimmed.replace(/[-]/g, '\\\\$&') + '\\\\b', 'i');" +
+                            "return re.test(ctx);" +
+                        "}" +
+                        "var parts = trimmed.split(/\\s+/).filter(Boolean);" +
+                        "if (parts.length > 1) {" +
+                            "var pat = parts.map(function(p){ return p.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'); }).join('\\\\s+');" +
+                            "var reMulti = new RegExp('\\\\b' + pat + '(\\\\b|\\\\s|$)', 'i');" +
+                            "return reMulti.test(ctx);" +
+                        "}" +
+                        "return ctx.indexOf(trimmed) !== -1;" +
+                    "}" +
+                    "var ctxLower = (r.contextText || '').toLowerCase();" +
+                    "for (var bi = 0; bi < blockedList.length; bi++) {" +
+                        "var rule = (blockedList[bi] || '').trim();" +
+                        "if (rule && matchRule(ctxLower, rule)) {" +
+                            "r.isBlocked = true;" +
+                            "r.blockReason = blockedList[bi];" +
+                            "break;" +
+                        "}" +
+                    "}" +
+                    "if (r.isBlocked) {" +
+                        "var card = res.el.closest('.rendered-markdown, .prose, .chat-markdown, [data-testid], div') || res.el;" +
+                        "try { card.setAttribute('data-ag-safety-blocked', 'true'); } catch (e) {}" +
+                        "r.clicked = false;" +
+                        "return true;" +
                     "}" +
                     "try {" +
                         "c.click();" +
@@ -250,6 +300,13 @@ public sealed class ElectronAutomationService : IElectronAutomationService
                     "} catch (e) {" +
                         "r.clicked = false;" +
                     "}" +
+                    "try {" +
+                        "var card = c.closest('[data-testid=\"interaction-takeover-card\"], [role=\"dialog\"], form, .bg-card') || document;" +
+                        "var continueBtn = card.querySelector('[data-testid=\"interaction-continue-button\"], button[type=\"submit\"]');" +
+                        "if (continueBtn && !continueBtn.disabled) {" +
+                            "continueBtn.click();" +
+                        "}" +
+                    "} catch (e) {}" +
                     "return true;" +
                 "}" +
             "}" +
@@ -262,23 +319,75 @@ public sealed class ElectronAutomationService : IElectronAutomationService
         "}" +
         "return JSON.stringify(r);";
 
-    // 事件驱动等待器的 JS 函数体（参数 target 为待匹配文本，waiterId 为本次等待标识）。
-    // 语义与 Playwright WaitForFunctionAsync 一致，但以 MutationObserver 实现：
-    // 立即命中返回 true；否则安装观察器并返回 Promise，DOM 变化命中时 resolve(true)。
-    // 等待器登记在 window.__agWaiters[waiterId]，供超时取消脚本调用 cancel() 中止
-    // （resolve(false) 并断开观察器），保证不在页面遗留观察器。
-    // 整段由 CDP Runtime.evaluate 直接求值，不走页面内 eval，兼容 Trusted Types CSP。
+    // 专门用于触发/确认提交按钮的 JS 函数体（无参数）。解决 ask_permission 多选项卡片必须点击提交的问题。
+    private const string SubmitApprovalBodyJs =
+        "var card = document.querySelector('[data-testid=\"interaction-takeover-card\"], [role=\"dialog\"], .bg-card') || document;" +
+        "var btn = card.querySelector('[data-testid=\"interaction-continue-button\"], button[type=\"submit\"]');" +
+        "if (btn && !btn.disabled) {" +
+            "try { btn.click(); return true; } catch (e) {}" +
+        "}" +
+        "return false;";
+
+    // 聚焦审批卡片的 JS 表达式。仅在卡片真实存在时将其聚焦，返回 boolean。
+    // 严格限制仅定位 interaction-takeover-card，严禁使用宽泛的 .outline-none[tabindex] 导致误聚焦侧边栏 Display Options 按钮。
+    private const string FocusApprovalCardJs =
+        "(function(){" +
+            "var c = document.querySelector('[data-testid=\"interaction-takeover-card\"]');" +
+            "if (c && c.focus) { c.focus(); return true; }" +
+            "return false;" +
+        "})();";
+
+    // 关闭任何意外弹出的菜单（如 Radix/Base UI 下拉菜单）。
+    private const string DismissOpenMenusJs =
+        "(function(){" +
+            "var menu = document.querySelector('[role=\"menu\"]');" +
+            "if (menu) {" +
+                "var triggerId = menu.getAttribute('aria-labelledby');" +
+                "var trigger = triggerId ? document.getElementById(triggerId) : null;" +
+                "if (trigger) { trigger.click(); return true; }" +
+                "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));" +
+                "return true;" +
+            "}" +
+            "return false;" +
+        "})();";
+
+    // 清理页面遗留冷却属性的 JS 表达式。
+    private const string CleanupLegacyDomJs =
+        "(function(){" +
+            "try { document.querySelectorAll('[data-ag-cooldown]').forEach(function(e){ e.removeAttribute('data-ag-cooldown'); }); } catch (e) {}" +
+        "})();";
+
+    // 事件驱动等待器的 JS 函数体（参数 target, waiterId, enableScheduler, coolingDownCids）。
+    // 在主视窗出现 targetText 或侧边栏出现非冷却中的 attention-dot 时立即 resolve(true)。
+    // 关键升级：内置 400ms 定时看门狗，与 MutationObserver 双通道协同，彻底解决 DOM 静止且冷却结束时挂死 60 秒的问题。
     private const string WaitForTargetTextBodyJs =
         "window.__agWaiters = window.__agWaiters || {};" +
         "if (window.__agWaiters[waiterId]) return false;" +
-        "function matches() {" + DetectTargetTextBodyJs + "}" +
+        "var cooling = coolingDownCids || [];" +
+        "function matches() {" +
+            "function checkTarget() {" + DetectTargetTextBodyJs + "}" +
+            "if (checkTarget()) return true;" +
+            "if (enableScheduler) {" +
+                "var rows = document.querySelectorAll('[data-testid=\"conversation-row-sidebar\"]');" +
+                "for (var i = 0; i < rows.length; i++) {" +
+                    "var r = rows[i];" +
+                    "if (r.getAttribute('data-selected') === 'true') continue;" +
+                    "var cid = r.getAttribute('data-cascade-id') || '';" +
+                    "if (cid && cooling.indexOf(cid) !== -1) continue;" +
+                    "if (r.querySelector('[data-testid=\"attention-dot\"], [data-testid=\"status-unread-dot\"], .animate-unread-ping')) return true;" +
+                "}" +
+            "}" +
+            "return false;" +
+        "}" +
         "if (matches()) return true;" +
         "return new Promise(function(resolve) {" +
             "var observer;" +
+            "var watchdogTimer;" +
             "var done = false;" +
             "function finish(value) {" +
                 "if (done) return;" +
                 "done = true;" +
+                "try { if (watchdogTimer) clearInterval(watchdogTimer); } catch (e) {}" +
                 "try { if (observer) observer.disconnect(); } catch (e) {}" +
                 "try { delete window.__agWaiters[waiterId]; } catch (e) {}" +
                 "resolve(value);" +
@@ -288,9 +397,70 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             "observer = new MutationObserver(function() {" +
                 "try { if (matches()) finish(true); } catch (e) {}" +
             "});" +
-            "observer.observe(root, { childList: true, subtree: true, characterData: true });" +
+            "observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true });" +
+            "watchdogTimer = setInterval(function() {" +
+                "try { if (matches()) finish(true); } catch (e) {}" +
+            "}, 400);" +
             "window.__agWaiters[waiterId] = { cancel: function() { finish(false); } };" +
         "});";
+
+    // 查找侧边栏全部待关注后台任务的 JS 函数体（参数 coolingDownCids，返回 JSON 字符串）。
+    // 关键升级：支持一次性抓取全部符合条件的等待任务队列，实现批量收割与单次原子切回，减少切屏频闪。
+    private const string FindBackgroundAttentionTaskBodyJs =
+        "var cooling = coolingDownCids || [];" +
+        "var rows = document.querySelectorAll('[data-testid=\"conversation-row-sidebar\"]');" +
+        "var tasks = [];" +
+        "for (var i = 0; i < rows.length; i++) {" +
+            "var r = rows[i];" +
+            "if (r.getAttribute('data-selected') === 'true') continue;" +
+            "var cid = r.getAttribute('data-cascade-id') || '';" +
+            "if (cid && cooling.indexOf(cid) !== -1) continue;" +
+            "var dot = r.querySelector('[data-testid=\"attention-dot\"], [data-testid=\"status-unread-dot\"], .animate-unread-ping');" +
+            "if (dot) {" +
+                "var title = (r.querySelector('span') || {}).innerText || r.innerText.split('\\n')[0] || '';" +
+                "tasks.push({ cascadeId: cid, title: title.trim() });" +
+            "}" +
+        "}" +
+        "return JSON.stringify({ found: tasks.length > 0, tasks: tasks });";
+
+    // 获取当前前台激活会话标识的 JS 表达式（返回 JSON 字符串）。
+    private const string GetCurrentConversationJs =
+        "(function() {" +
+            "var curRow = document.querySelector('[data-testid=\"conversation-row-sidebar\"][data-selected=\"true\"]');" +
+            "var cid = curRow ? curRow.getAttribute('data-cascade-id') : null;" +
+            "var title = curRow ? ((curRow.querySelector('span') || {}).innerText || curRow.innerText.split('\\n')[0]) : document.title;" +
+            "return JSON.stringify({ cascadeId: cid || '', title: (title || '').trim() });" +
+        "})();";
+
+    // 切换至指定 cascade-id 会话的 JS 函数体（参数 targetCid）。
+    // 关键升级：支持居中滚动（scrollIntoView）与父级滚动容器校正，彻底解决 3 个及以上多任务在滚动条不可见区域时点击失效的问题。
+    private const string SwitchConversationBodyJs =
+        "var row = document.querySelector('[data-testid=\"conversation-row-sidebar\"][data-cascade-id=\"' + targetCid + '\"]');" +
+        "if (!row) return false;" +
+        "try {" +
+            "row.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });" +
+        "} catch (e) {" +
+            "try { row.scrollIntoView(true); } catch (e2) {}" +
+        "}" +
+        "try {" +
+            "var container = row.closest('[data-testid=\"conversation-list-sidebar\"]') || row.closest('.overflow-y-auto');" +
+            "if (container) {" +
+                "var cRect = container.getBoundingClientRect();" +
+                "var rRect = row.getBoundingClientRect();" +
+                "if (rRect.top < cRect.top || rRect.bottom > cRect.bottom) {" +
+                    "container.scrollTop += (rRect.top - cRect.top - (cRect.height - rRect.height) / 2);" +
+                "}" +
+            "}" +
+        "} catch (e3) {}" +
+        "try { if (row.focus) row.focus(); } catch (e4) {}" +
+        "var target = row.querySelector('a') || row;" +
+        "try {" +
+            "target.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, cancelable: true }));" +
+            "target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));" +
+            "target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));" +
+        "} catch (e5) {}" +
+        "try { target.click(); } catch (e6) {}" +
+        "return true;";
 
     // 取消指定等待器的 JS 函数体（参数 waiterId）。用于心跳超时后中止页面内等待器。
     private const string CancelWaiterBodyJs =
@@ -325,6 +495,48 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     // RunAutomationAsync 开始时复位为 false，确保停止后可以再次启动
     // （此前版本缺少复位，导致第二次运行后 StopAsync 提前返回、资源无法释放）。
     private bool _stopped;
+
+    // 会话冷却时间字典（键为 cascadeId，值为 UTC 过期时间）。在内存中统一管理，避免污染页面 DOM 属性导致持久性卡死。
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _taskCooldowns = new(StringComparer.OrdinalIgnoreCase);
+
+
+
+    /// <summary>
+    /// 获取当前处于冷却中的全部会话 ID，并自动清理已过期的记录。
+    /// </summary>
+    private string[] GetCoolingDownCascadeIds()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var expired = new List<string>();
+        var active = new List<string>();
+        foreach (var kvp in _taskCooldowns)
+        {
+            if (kvp.Value > now)
+            {
+                active.Add(kvp.Key);
+            }
+            else
+            {
+                expired.Add(kvp.Key);
+            }
+        }
+        foreach (var key in expired)
+        {
+            _taskCooldowns.TryRemove(key, out _);
+        }
+        return active.ToArray();
+    }
+
+    /// <summary>
+    /// 对指定会话设置冷却时长（秒）。
+    /// </summary>
+    private void SetTaskCooldown(string cascadeId, TimeSpan duration)
+    {
+        if (!string.IsNullOrWhiteSpace(cascadeId))
+        {
+            _taskCooldowns[cascadeId] = DateTimeOffset.UtcNow.Add(duration);
+        }
+    }
 
     /// <summary>
     /// 构造函数，注入日志服务与审批审计服务。
@@ -369,10 +581,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     /// <param name="cancellationToken">取消令牌，用于界面"停止"按钮中断监控循环。</param>
     public async Task RunAutomationAsync(AutomationConfig config, CancellationToken cancellationToken)
     {
-        if (config is null)
-        {
-            throw new ArgumentNullException(nameof(config));
-        }
+        ArgumentNullException.ThrowIfNull(config);
 
         const string stepMonitor = "监控循环";
 
@@ -418,7 +627,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             sessionsSnapshot = _sessions.ToArray();
         }
         var monitorTasks = sessionsSnapshot
-            .Select(session => RunTargetMonitorAsync(session, targetText, cancellationToken))
+            .Select(session => RunTargetMonitorAsync(session, config, cancellationToken))
             .ToList();
 
         try
@@ -483,9 +692,9 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     }
 
     /// <summary>
-    /// 触发 StatisticsChanged 事件，向界面推送当前聚合统计快照。
+    /// 触发 StatisticsChanged 事件，向界面推送当前聚合统计快照与逐目标独立统计。
     /// 聚合规则：确认次数为全部目标之和；CdpPort 取首个已连接目标端口；
-    /// IsConnected 表示是否至少一个目标已连接；TargetSummary 为逐目标状态摘要。
+    /// IsConnected 表示是否至少一个目标已连接；TargetSummary 为逐目标状态摘要；TargetDetails 为独立明细。
     /// </summary>
     private void RaiseStatisticsChanged()
     {
@@ -496,6 +705,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             var firstConnectedPort = 0;
             var anyConnected = false;
             var summaryBuilder = new StringBuilder();
+            var details = new List<TargetStatistics>();
 
             foreach (var session in _sessions)
             {
@@ -516,13 +726,20 @@ public sealed class ElectronAutomationService : IElectronAutomationService
                 summaryBuilder.Append(session.IsConnected
                     ? $"{session.Profile.Name}:{session.CdpPort}✓"
                     : $"{session.Profile.Name}:等待中");
+
+                details.Add(new TargetStatistics(
+                    session.Profile.Name,
+                    session.IsConnected,
+                    session.CdpPort,
+                    session.ConfirmationCount));
             }
 
             snapshot = new AutomationStatistics(
                 totalConfirmations,
                 firstConnectedPort,
                 anyConnected,
-                summaryBuilder.ToString());
+                summaryBuilder.ToString(),
+                details);
         }
 
         StatisticsChanged?.Invoke(this, snapshot);
@@ -575,19 +792,21 @@ public sealed class ElectronAutomationService : IElectronAutomationService
 
     /// <summary>
     /// 单个监控目标的守护循环：
-    /// 等待目标应用调试端口就绪 → 建立 CDP 连接 → 轮询检测目标文本出现 →
-    /// 点击交互行并按 Enter 确认 → 继续等待。目标掉线时自动回到"等待接入"阶段重连，
-    /// 全程不中断其他目标的监控，直至取消令牌触发或服务停止。
+    /// 等待目标应用调试端口就绪 → 建立 CDP 连接 → 轮询检测目标文本出现/后台任务待审批 →
+    /// 优先处理当前视窗（高危命令拦截跳过，正常操作自动确认） → 若当前视窗无待审批且开启调度，
+    /// 自动切换后台任务进行审批并恢复原会话 → 冷却后继续等待。
     /// </summary>
     /// <param name="session">目标会话（承载连接状态与该目标确认计数）。</param>
-    /// <param name="targetText">待匹配的交互项文本（不区分大小写）。</param>
+    /// <param name="config">自动化配置（含目标文本、敏感命令黑名单、后台调度开关等）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     private async Task RunTargetMonitorAsync(
         TargetSession session,
-        string targetText,
+        AutomationConfig config,
         CancellationToken cancellationToken)
     {
-        // 日志步骤名直接使用目标应用名，多目标日志交错时一眼可辨归属。
+        var targetText = string.IsNullOrWhiteSpace(config.YesAllowButtonText)
+            ? "Yes, allow this time"
+            : config.YesAllowButtonText.Trim();
         var step = session.Profile.Name;
 
         while (!cancellationToken.IsCancellationRequested && !IsStopped)
@@ -599,13 +818,12 @@ public sealed class ElectronAutomationService : IElectronAutomationService
                 continue;
             }
 
-            // ===== 阶段 2：事件驱动式等待目标交互项出现 =====
-            // 向页面注入 MutationObserver 等待器并以 CDP Runtime.evaluate(awaitPromise)
-            // 挂起等待：DOM 变化命中即返回（毫秒级），等待期间零 CPU 开销。
+            // ===== 阶段 2：事件驱动式等待目标交互项出现或后台任务出现指示灯 =====
             bool detected;
             try
             {
-                detected = await WaitForTargetTextAsync(session, targetText, cancellationToken, step);
+                detected = await WaitForTargetTextAsync(
+                    session, targetText, config.EnableBackgroundScheduler, step, cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -613,8 +831,6 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             }
             catch (PlaywrightException ex)
             {
-                // CDP 连接断开（目标应用重启、崩溃等）：释放本目标资源，
-                // 回到"等待接入"阶段自动重连，不影响其他目标。
                 _loggingService.LogWarning(
                     $"等待 '{targetText}' 时 Playwright 异常，判定 CDP 连接已断开，将自动重新接入。" +
                     $"异常信息：{ex.Message}",
@@ -624,7 +840,6 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             }
             catch (Exception ex)
             {
-                // 其他非预期异常不中断监控循环，记 WARN 后短暂退避继续等待。
                 _loggingService.LogWarning(
                     $"等待 '{targetText}' 时发生非预期异常，将退避后继续等待。异常信息：{ex.Message}",
                     step);
@@ -641,71 +856,284 @@ public sealed class ElectronAutomationService : IElectronAutomationService
 
             if (!detected)
             {
-                // 服务已停止（未触发取消）：退出循环。
                 break;
             }
 
-            // ===== 阶段 3：检测到交互项，点击选中并按 Enter 确认 =====
-            var totalConfirmations = IncrementConfirmationCount(session);
-            _loggingService.LogInfo(
-                $"✓ [全局第{totalConfirmations}次确认 / 本目标第{GetSessionConfirmationCount(session)}次] " +
-                $"检测到包含 '{targetText}' 的交互行出现",
-                step);
-            RaiseStatisticsChanged();
-
+            // ===== 阶段 3：优先检查当前主视窗是否有待审批项 =====
             try
             {
-                // 通过 CDP 执行查找+点击脚本，并获取详细 DOM 诊断信息与审批请求正文
-                var (found, clicked, diagInfo, requestContext) =
-                    await FindAndClickAllowThisTimeAsync(session, targetText);
+                var (found, clicked, isBlocked, blockReason, diagInfo, requestContext) =
+                    await ProcessApprovalInCurrentViewAsync(session, targetText, config.BlockedCommands);
 
-                if (!string.IsNullOrWhiteSpace(diagInfo))
+                if (found)
                 {
-                    _loggingService.LogInfo(diagInfo, step);
+                    if (isBlocked)
+                    {
+                        // 敏感高危拦截
+                        _loggingService.LogWarning(
+                            $"⚠️ [安全拦截] 发现敏感高危操作（命中规则: '{blockReason}'），已跳过自动批准，交由人工确认！\n" +
+                            $"  请求正文: {(string.IsNullOrWhiteSpace(requestContext) ? "（未知）" : requestContext)}",
+                            step);
+
+                        var blockedRecord = new ApprovalRecord(
+                            DateTimeOffset.Now,
+                            session.Profile.Name,
+                            targetText,
+                            requestContext,
+                            Clicked: false,
+                            EnterSent: false,
+                            IsBlocked: true,
+                            BlockReason: blockReason);
+                        _approvalAuditService.Append(blockedRecord);
+                        ApprovalRecorded?.Invoke(this, blockedRecord);
+
+                        RaiseStatusChanged($"[{step}] ⚠️ 已拦截高危操作: {blockReason}");
+                    }
+                    else
+                    {
+                        var totalConfirmations = IncrementConfirmationCount(session);
+                        _loggingService.LogInfo(
+                            $"✓ [全局第{totalConfirmations}次确认 / 本目标第{GetSessionConfirmationCount(session)}次] " +
+                            $"检测到包含 '{targetText}' 的交互行出现",
+                            step);
+                        RaiseStatisticsChanged();
+
+                        if (!string.IsNullOrWhiteSpace(diagInfo))
+                        {
+                            _loggingService.LogInfo(diagInfo, step);
+                        }
+
+                        if (clicked)
+                        {
+                            _loggingService.LogInfo("  已点击选中交互行", step);
+                        }
+                        else
+                        {
+                            _loggingService.LogInfo("  未能点击交互行容器，将尝试查找提交按钮与 Enter 键确认", step);
+                        }
+
+                        // 等待 100ms 允许 React 状态更新并启用提交按钮（特别针对 ask_permission 多选项卡片必须点击提交的问题）
+                        await Task.Delay(100, cancellationToken);
+                        var submitted = await TryClickSubmitButtonAsync(session);
+                        if (submitted)
+                        {
+                            _loggingService.LogInfo("  已点击 Submit/Continue 确认按钮", step);
+                        }
+
+                        // 仅当未能通过点击 Submit 提交时，才尝试定位审批卡片并通过 Enter 键兜底确认
+                        var enterSent = false;
+                        if (!submitted)
+                        {
+                            var cardFocused = await FocusApprovalCardIfPresentAsync(session);
+                            if (cardFocused)
+                            {
+                                IPage? page;
+                                lock (_resourceLock)
+                                {
+                                    page = session.Page;
+                                }
+                                if (page is not null)
+                                {
+                                    await page.Keyboard.PressAsync("Enter");
+                                    enterSent = true;
+                                    _loggingService.LogInfo("  已通过 Enter 键兜底确认", step);
+                                }
+                            }
+                            else
+                            {
+                                _loggingService.LogInfo("  交互项点击已生效，审批卡片已关闭（无需 Enter 兜底）", step);
+                            }
+                        }
+
+                        // 确保没有任何意外弹出的菜单遗留
+                        await DismissOpenMenusAsync(session);
+
+                        var approvalRecord = new ApprovalRecord(
+                            DateTimeOffset.Now,
+                            session.Profile.Name,
+                            targetText,
+                            requestContext,
+                            clicked || submitted,
+                            enterSent,
+                            IsBlocked: false);
+                        _approvalAuditService.Append(approvalRecord);
+                        ApprovalRecorded?.Invoke(this, approvalRecord);
+
+                        RaiseStatusChanged($"[{step}] 已确认 {GetSessionConfirmationCount(session)} 次");
+                    }
+
+                    // 当前视窗已处理，冷却后继续下一轮
+                    try
+                    {
+                        await Task.Delay(ConfirmCooldown, cancellationToken);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    continue;
                 }
 
-                if (clicked)
+                // ===== 阶段 4：当前视窗无待审批项，若开启了侧边栏调度，检查后台待审批任务 =====
+                if (config.EnableBackgroundScheduler)
                 {
-                    _loggingService.LogInfo("  已点击选中交互行", step);
-                }
-                else
-                {
-                    _loggingService.LogInfo(
-                        "  未能点击交互行容器，将直接按 Enter 尝试确认",
-                        step);
-                }
+                    var bgTasks = await GetPendingBackgroundAttentionTasksAsync(session);
+                    if (bgTasks.Count > 0)
+                    {
+                        // 核心保障：开启物理级光标与前台窗口焦点守护作用域（严格防止漂移到主屏左上角 (0, 0)）
+                        using var cursorScope = SafeCursorManager.BeginScope(_loggingService, forceRestorePosition: true, restoreForeground: true);
 
-                IPage? page;
-                lock (_resourceLock)
-                {
-                    page = session.Page;
-                }
-                var enterSent = false;
-                if (page is not null)
-                {
-                    await page.Keyboard.PressAsync("Enter");
-                    enterSent = true;
-                    _loggingService.LogInfo("  已发送 Enter 键确认", step);
-                }
-                else
-                {
-                    _loggingService.LogWarning("  页面引用缺失，无法发送 Enter 键", step);
-                }
+                        var originalConv = await GetCurrentConversationAsync(session);
+                        var approvedCount = 0;
+                        var anySwitched = false;
 
-                // 审批追溯：持久化本次确认行为（含请求正文）并通知界面审批历史。
-                // 审计服务内部自行消化 IO 异常；事件订阅方异常由外层 catch 兜底，
-                // 均不影响监控主流程。
-                var approvalRecord = new ApprovalRecord(
-                    DateTimeOffset.Now,
-                    session.Profile.Name,
-                    targetText,
-                    requestContext,
-                    clicked,
-                    enterSent);
-                _approvalAuditService.Append(approvalRecord);
-                ApprovalRecorded?.Invoke(this, approvalRecord);
+                        for (var taskIdx = 0; taskIdx < bgTasks.Count; taskIdx++)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var bgTask = bgTasks[taskIdx];
+                            if (string.IsNullOrWhiteSpace(bgTask.CascadeId)) continue;
 
-                RaiseStatusChanged($"[{step}] 已确认 {GetSessionConfirmationCount(session)} 次");
+                            // 若原工作会话就是这个任务，不需要通过后台调度切入（下一轮主视窗会自动处理）
+                            if (string.Equals(bgTask.CascadeId, originalConv.CascadeId, StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+
+                            _loggingService.LogInfo(
+                                $"[多任务调度] 发现后台任务 '{bgTask.Title}' (批次 {taskIdx + 1}/{bgTasks.Count}) 处于等待/关注状态，自动切换进入...",
+                                step);
+
+                            // 1. 切换至后台任务（居中滚动并派发事件，且校验激活状态）
+                            var switched = await SwitchConversationAsync(session, bgTask.CascadeId, cancellationToken);
+                            if (!switched)
+                            {
+                                _loggingService.LogWarning(
+                                    $"[多任务调度] 切换至后台任务 '{bgTask.Title}' 失败，本轮跳过以避免误施加冷却惩罚",
+                                    step);
+                                continue;
+                            }
+                            anySwitched = true;
+
+                            // 2. 自适应显式等待并处理新视图中的审批项（每 50ms 轮询探测，上限 2500ms，卡片一出现毫秒级响应）
+                            var (bgFound, bgClicked, bgBlocked, bgBlockReason, bgDiag, bgContext) =
+                                await ProcessApprovalWithAdaptiveWaitAsync(
+                                    session, targetText, config.BlockedCommands, TimeSpan.FromMilliseconds(2500), cancellationToken);
+
+                            if (bgFound)
+                            {
+                                if (bgBlocked)
+                                {
+                                    _loggingService.LogWarning(
+                                        $"⚠️ [安全拦截-后台任务: {bgTask.Title}] 操作包含敏感命令规则 '{bgBlockReason}'，已跳过自动批准，交由人工确认！\n" +
+                                        $"  请求正文: {(string.IsNullOrWhiteSpace(bgContext) ? "（未知）" : bgContext)}",
+                                        step);
+
+                                    var bgBlockedRecord = new ApprovalRecord(
+                                        DateTimeOffset.Now,
+                                        session.Profile.Name,
+                                        targetText,
+                                        $"[{bgTask.Title}] {bgContext}",
+                                        Clicked: false,
+                                        EnterSent: false,
+                                        IsBlocked: true,
+                                        BlockReason: bgBlockReason);
+                                    _approvalAuditService.Append(bgBlockedRecord);
+                                    ApprovalRecorded?.Invoke(this, bgBlockedRecord);
+
+                                    // 拦截后施加假警报冷却，避免重复频繁切入该被拦截卡片
+                                    SetTaskCooldown(bgTask.CascadeId, FalseAlarmCooldown);
+                                }
+                                else
+                                {
+                                    var total = IncrementConfirmationCount(session);
+                                    _loggingService.LogInfo(
+                                        $"✓ [多任务调度-全局第{total}次确认] 后台任务 '{bgTask.Title}' 审批通过并确认",
+                                        step);
+                                    RaiseStatisticsChanged();
+
+                                    // 等待 100ms 允许 React 状态更新并启用提交按钮（特别针对 ask_permission 多选项卡片必须点击提交的问题）
+                                    await Task.Delay(100, cancellationToken);
+                                    var bgSubmitted = await TryClickSubmitButtonAsync(session);
+                                    if (bgSubmitted)
+                                    {
+                                        _loggingService.LogInfo("  已点击 Submit/Continue 确认按钮", step);
+                                    }
+
+                                    // 仅当未能通过点击 Submit 提交时，才尝试定位审批卡片并通过 Enter 键兜底确认
+                                    var enterSent = false;
+                                    if (!bgSubmitted)
+                                    {
+                                        var cardFocused = await FocusApprovalCardIfPresentAsync(session);
+                                        if (cardFocused)
+                                        {
+                                            IPage? page;
+                                            lock (_resourceLock)
+                                            {
+                                                page = session.Page;
+                                            }
+                                            if (page is not null)
+                                            {
+                                                await page.Keyboard.PressAsync("Enter");
+                                                enterSent = true;
+                                                _loggingService.LogInfo("  已通过 Enter 键兜底确认", step);
+                                            }
+                                        }
+                                        else
+                                        {
+                                            _loggingService.LogInfo("  交互项点击已生效，审批卡片已关闭（无需 Enter 兜底）", step);
+                                        }
+                                    }
+
+                                    // 确保没有任何意外弹出的菜单遗留
+                                    await DismissOpenMenusAsync(session);
+
+                                    var bgRecord = new ApprovalRecord(
+                                        DateTimeOffset.Now,
+                                        session.Profile.Name,
+                                        targetText,
+                                        $"[{bgTask.Title}] {bgContext}",
+                                        bgClicked || bgSubmitted,
+                                        enterSent,
+                                        IsBlocked: false);
+                                    _approvalAuditService.Append(bgRecord);
+                                    ApprovalRecorded?.Invoke(this, bgRecord);
+                                    approvedCount++;
+
+                                    // 关键实践：成功审批后仅施加极短的状态消除防抖（1.8 秒），绝不施加 25 秒粗暴封锁
+                                    SetTaskCooldown(bgTask.CascadeId, PostApprovalDebounce);
+                                }
+                            }
+                            else
+                            {
+                                _loggingService.LogInfo(
+                                    $"[多任务调度] 后台任务 '{bgTask.Title}' 未检测到待审批按钮（可能为常规生成结束提示）",
+                                    step);
+                                // 未检测到待审批按钮时，施加假警报冷却（8秒），避免死循环频繁切入
+                                SetTaskCooldown(bgTask.CascadeId, FalseAlarmCooldown);
+                            }
+                        }
+
+                        // 3. 批量收割完毕：若曾切入过后台任务，统一执行一次切回原工作会话
+                        if (anySwitched && !string.IsNullOrWhiteSpace(originalConv.CascadeId))
+                        {
+                            await SwitchConversationAsync(session, originalConv.CascadeId, cancellationToken);
+                            await Task.Delay(TimeSpan.FromMilliseconds(300), cancellationToken);
+                            _loggingService.LogInfo(
+                                $"[多任务调度] 批量审批处理完毕（共检查 {bgTasks.Count} 个，确认 {approvedCount} 次），已切回原工作会话 '{(string.IsNullOrWhiteSpace(originalConv.Title) ? originalConv.CascadeId : originalConv.Title)}'",
+                                step);
+                        }
+
+                        try
+                        {
+                            await Task.Delay(ConfirmCooldown, cancellationToken);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        continue;
+                    }
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -713,13 +1141,11 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             }
             catch (Exception ex)
             {
-                // 确认操作异常不中断循环，下一轮仍可重试。
                 _loggingService.LogWarning(
-                    $"  确认操作异常，将在下一轮重试。异常信息：{ex.Message}",
+                    $"  处理审批或调度操作异常，将在下一轮重试。异常信息：{ex.Message}",
                     step);
             }
 
-            // 冷却等待，避免对同一弹窗重复触发 Enter。
             try
             {
                 await Task.Delay(ConfirmCooldown, cancellationToken);
@@ -745,24 +1171,27 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     /// </summary>
     /// <param name="session">目标会话（须已连接）。</param>
     /// <param name="targetText">待匹配的交互项文本。</param>
-    /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="enableScheduler">是否同时监听侧边栏后台任务状态。</param>
     /// <param name="step">日志步骤名（目标应用名）。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>true 表示检测到目标文本；false 表示服务已停止（未触发取消但需退出）。</returns>
     private async Task<bool> WaitForTargetTextAsync(
         TargetSession session,
         string targetText,
-        CancellationToken cancellationToken,
-        string step)
+        bool enableScheduler,
+        string step,
+        CancellationToken cancellationToken)
     {
         var monitorStartedAt = DateTime.UtcNow;
 
         while (!cancellationToken.IsCancellationRequested && !IsStopped)
         {
+            var coolingCids = GetCoolingDownCascadeIds();
             // 安装页面内等待器并挂起等待其 Promise 完成（命中/被取消/断线）。
             var waiterId = Guid.NewGuid().ToString("N");
             var waitTask = EvaluateViaCdpAsync(
                 session,
-                BuildWaiterExpression(targetText, waiterId),
+                BuildWaiterExpression(targetText, waiterId, enableScheduler, coolingCids),
                 awaitPromise: true);
 
             // 等待命中或心跳超时（awaitPromise 的 SendAsync 不含协议超时，心跳完全由本侧控制）。
@@ -886,15 +1315,53 @@ public sealed class ElectronAutomationService : IElectronAutomationService
 
     /// <summary>
     /// 组装事件驱动等待器的完整调用表达式：
-    /// (function(target, waiterId){ ...body... })("json文本", "json等待器标识")。
+    /// (function(target, waiterId, enableScheduler){ ...body... })("json文本", "json等待器标识", bool)。
     /// </summary>
     /// <param name="targetText">待匹配的交互文本。</param>
     /// <param name="waiterId">本次等待器标识。</param>
+    /// <param name="enableScheduler">是否同时监听侧边栏后台任务状态。</param>
     /// <returns>完整调用表达式字符串。</returns>
-    private static string BuildWaiterExpression(string targetText, string waiterId)
+    private static string BuildWaiterExpression(string targetText, string waiterId, bool enableScheduler, string[]? coolingDownCids)
     {
-        return "(function(target, waiterId){" + WaitForTargetTextBodyJs + "})(" +
-               JsonSerializer.Serialize(targetText) + "," + JsonSerializer.Serialize(waiterId) + ");";
+        return "(function(target, waiterId, enableScheduler, coolingDownCids){" + WaitForTargetTextBodyJs + "})(" +
+               JsonSerializer.Serialize(targetText) + "," +
+               JsonSerializer.Serialize(waiterId) + "," +
+               (enableScheduler ? "true" : "false") + "," +
+               JsonSerializer.Serialize(coolingDownCids ?? Array.Empty<string>()) + ");";
+    }
+
+    /// <summary>
+    /// 组装查找侧边栏待关注后台任务调用表达式。
+    /// </summary>
+    private static string BuildFindBackgroundAttentionExpression(string[]? coolingDownCids)
+    {
+        return "(function(coolingDownCids){" + FindBackgroundAttentionTaskBodyJs + "})(" +
+               JsonSerializer.Serialize(coolingDownCids ?? Array.Empty<string>()) + ");";
+    }
+
+    /// <summary>
+    /// 组装带敏感拦截规则的查找处理表达式。
+    /// </summary>
+    private static string BuildCallExpressionWithBlocked(
+        string functionBodyJs, string targetText, IEnumerable<string>? blockedRules)
+    {
+        var rules = (blockedRules ?? Enumerable.Empty<string>())
+            .Where(r => !string.IsNullOrWhiteSpace(r))
+            .Select(r => r.Trim())
+            .ToArray();
+
+        return "(function(target, blockedRules){" + functionBodyJs + "})(" +
+               JsonSerializer.Serialize(targetText) + "," +
+               JsonSerializer.Serialize(rules) + ");";
+    }
+
+    /// <summary>
+    /// 组装切换会话表达式。
+    /// </summary>
+    private static string BuildSwitchConversationExpression(string cascadeId)
+    {
+        return "(function(targetCid){" + SwitchConversationBodyJs + "})(" +
+               JsonSerializer.Serialize(cascadeId) + ");";
     }
 
     /// <summary>
@@ -1041,6 +1508,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
                     $"已通过 CDP 连接（端口 {cdpPort}），页面标题：{pageTitle}（共 {context.Pages.Count} 个页面）",
                     step);
                 RaiseStatusChanged($"[{step}] 已连接（端口 {cdpPort}），监控中");
+                await CleanupLegacyDomAttributesAsync(session);
                 return;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1298,7 +1766,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     /// <returns>CDP 调试端口号。</returns>
     /// <exception cref="InvalidOperationException">无法获取 %APPDATA% 路径或文件内容无法解析。</exception>
     /// <exception cref="FileNotFoundException">DevToolsActivePort 文件不存在。</exception>
-    private int DiscoverCdpPort(AppTargetProfile profile)
+    private static int DiscoverCdpPort(AppTargetProfile profile)
     {
         var appDataPath = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         if (string.IsNullOrWhiteSpace(appDataPath))
@@ -1346,25 +1814,18 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     }
 
     /// <summary>
-    /// 在目标页面 DOM 中搜索 targetText 文本节点（忽略大小写），找到后提取其 DOM 路径、
-    /// 标签、Class、可见性、尺寸及外层容器 HTML 等诊断信息，并尝试点击选中。
-    /// 点击前先从审批卡片祖先容器提取请求正文（供审批追溯）。
-    /// 通过原始 CDP Runtime.evaluate 执行（兼容启用了 Trusted Types CSP 的页面），
-    /// 使用 TreeWalker 遍历所有文本节点，并递归进入 shadowRoot 覆盖 Web 组件场景。
+    /// 在当前视图中搜索并处理审批项。先检查敏感命令规则，若命中高危规则则打上安全拦截标记不点击；
+    /// 若未命中高危规则，则点击该交互项。
     /// </summary>
-    /// <param name="session">目标会话（须已连接，持有 CDP 会话）。</param>
-    /// <param name="targetText">待匹配的交互文本（不区分大小写）。</param>
-    /// <returns>(found: 是否找到文本, clicked: 是否成功点击交互行, diagInfo: 详细诊断文本,
-    /// requestContext: 清洗后的请求正文，提取失败为空字符串)。</returns>
-    private async Task<(bool found, bool clicked, string diagInfo, string requestContext)> FindAndClickAllowThisTimeAsync(
-        TargetSession session, string targetText)
+    private async Task<(bool Found, bool Clicked, bool IsBlocked, string BlockReason, string DiagInfo, string RequestContext)>
+        ProcessApprovalInCurrentViewAsync(TargetSession session, string targetText, IEnumerable<string>? blockedCommands)
     {
-        var jsonResult = await EvaluateStringViaCdpAsync(
-            session, BuildCallExpression(FindAndClickBodyJs, targetText));
+        var expr = BuildCallExpressionWithBlocked(FindAndProcessApprovalBodyJs, targetText, blockedCommands);
+        var jsonResult = await EvaluateStringViaCdpAsync(session, expr);
 
         if (string.IsNullOrWhiteSpace(jsonResult))
         {
-            return (false, false, "页面侧脚本未返回结果（页面可能正在导航/刷新）", string.Empty);
+            return (false, false, false, string.Empty, "页面脚本未返回结果（页面可能正在导航/刷新）", string.Empty);
         }
 
         try
@@ -1373,6 +1834,8 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             var root = doc.RootElement;
             var found = root.GetProperty("found").GetBoolean();
             var clicked = root.GetProperty("clicked").GetBoolean();
+            var isBlocked = root.TryGetProperty("isBlocked", out var bElem) && bElem.GetBoolean();
+            var blockReason = root.TryGetProperty("blockReason", out var rElem) ? (rElem.GetString() ?? "") : "";
             var matchedText = root.GetProperty("matchedText").GetString() ?? "";
             var tag = root.GetProperty("tag").GetString() ?? "";
             var className = root.GetProperty("className").GetString() ?? "";
@@ -1392,19 +1855,260 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             var diag = $"【DOM定位分析】\n" +
                        $"  • 命中文字：\"{matchedText}\"\n" +
                        $"  • 请求正文：{(string.IsNullOrWhiteSpace(requestContext) ? "（未能提取）" : requestContext)}\n" +
+                       $"  • 敏感拦截：{(isBlocked ? $"⚠️ 是 (规则: '{blockReason}')" : "否 (安全通过)")}\n" +
                        $"  • 所在元素：<{tag}> (class='{className}', id='{id}')\n" +
                        $"  • 可见状态：{(isVisible ? $"可见 (尺寸: {rectW}x{rectH})" : "不可见/隐藏")}\n" +
                        $"  • DOM路径：{domPath}\n" +
-                       $"  • 触发点击容器：<{clickableTag} class='{clickableClass}'> (点击状态: {(clicked ? "成功" : "失败")})\n" +
+                       $"  • 触发容器：<{clickableTag} class='{clickableClass}'> (点击状态: {(clicked ? "成功" : (isBlocked ? "已安全拦截跳过" : "失败"))})\n" +
                        $"  • 容器HTML片段：{outerHtml}";
 
-            return (found, clicked, diag, requestContext);
+            return (found, clicked, isBlocked, blockReason, diag, requestContext);
         }
         catch
         {
             var found = jsonResult.Contains("\"found\":true");
             var clicked = jsonResult.Contains("\"clicked\":true");
-            return (found, clicked, $"原始分析结果: {jsonResult}", string.Empty);
+            var isBlocked = jsonResult.Contains("\"isBlocked\":true");
+            return (found, clicked, isBlocked, string.Empty, $"原始分析结果: {jsonResult}", string.Empty);
+        }
+    }
+
+    /// <summary>
+    /// 自适应显式等待当前视窗渲染并处理审批项（高频 50ms 轮询探测，上限 maxTimeout）。
+    /// 解决 React 异步挂载延迟问题，按钮一出现即刻返回点击，彻底消除固定 Task.Delay 假死或超时误判。
+    /// </summary>
+    private async Task<(bool Found, bool Clicked, bool IsBlocked, string BlockReason, string DiagInfo, string RequestContext)>
+        ProcessApprovalWithAdaptiveWaitAsync(
+            TargetSession session,
+            string targetText,
+            IEnumerable<string>? blockedCommands,
+            TimeSpan maxTimeout,
+            CancellationToken cancellationToken)
+    {
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var pollInterval = TimeSpan.FromMilliseconds(50);
+
+        while (stopwatch.Elapsed < maxTimeout && !cancellationToken.IsCancellationRequested)
+        {
+            var result = await ProcessApprovalInCurrentViewAsync(session, targetText, blockedCommands);
+            if (result.Found)
+            {
+                return result;
+            }
+
+            try
+            {
+                await Task.Delay(pollInterval, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+        }
+
+        // 超时前做最后一次探测兜底
+        return await ProcessApprovalInCurrentViewAsync(session, targetText, blockedCommands);
+    }
+
+    /// <summary>
+    /// 检查侧边栏处于等待状态（带 attention-dot）且非冷却中的所有后台会话列表。
+    /// 支持批量返回，便于流水线式连续处理并单次切回。
+    /// </summary>
+    private async Task<List<(string CascadeId, string Title)>> GetPendingBackgroundAttentionTasksAsync(TargetSession session)
+    {
+        var coolingCids = GetCoolingDownCascadeIds();
+        var expr = BuildFindBackgroundAttentionExpression(coolingCids);
+        var json = await EvaluateStringViaCdpAsync(session, expr);
+        var result = new List<(string CascadeId, string Title)>();
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return result;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("tasks", out var tasksElem) && tasksElem.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in tasksElem.EnumerateArray())
+                {
+                    var cid = item.TryGetProperty("cascadeId", out var cElem) ? (cElem.GetString() ?? "") : "";
+                    var title = item.TryGetProperty("title", out var tElem) ? (tElem.GetString() ?? "") : "";
+                    if (!string.IsNullOrWhiteSpace(cid))
+                    {
+                        result.Add((cid, title));
+                    }
+                }
+            }
+            else if (root.TryGetProperty("found", out var fElem) && fElem.GetBoolean())
+            {
+                var cid = root.TryGetProperty("cascadeId", out var cElem) ? (cElem.GetString() ?? "") : "";
+                var title = root.TryGetProperty("title", out var tElem) ? (tElem.GetString() ?? "") : "";
+                if (!string.IsNullOrWhiteSpace(cid))
+                {
+                    result.Add((cid, title));
+                }
+            }
+        }
+        catch
+        {
+            // 忽略解析异常
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// 检查侧边栏是否有处于等待状态（带 attention-dot）且非冷却中的首个后台会话（向下兼容）。
+    /// </summary>
+    private async Task<(bool Found, string CascadeId, string Title)> CheckBackgroundAttentionTaskAsync(TargetSession session)
+    {
+        var tasks = await GetPendingBackgroundAttentionTasksAsync(session);
+        if (tasks.Count > 0)
+        {
+            return (true, tasks[0].CascadeId, tasks[0].Title);
+        }
+        return (false, string.Empty, string.Empty);
+    }
+
+    /// <summary>
+    /// 获取当前前台激活会话标识。
+    /// </summary>
+    private async Task<(string CascadeId, string Title)> GetCurrentConversationAsync(TargetSession session)
+    {
+        var json = await EvaluateStringViaCdpAsync(session, GetCurrentConversationJs);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return (string.Empty, string.Empty);
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var cid = root.TryGetProperty("cascadeId", out var cElem) ? (cElem.GetString() ?? "") : "";
+            var title = root.TryGetProperty("title", out var tElem) ? (tElem.GetString() ?? "") : "";
+            return (cid, title);
+        }
+        catch
+        {
+            return (string.Empty, string.Empty);
+        }
+    }
+
+    /// <summary>
+    /// 切换到指定会话。支持居中滚动（消除滚动条不可见盲区）、模拟鼠标事件派发、以及轮询校验激活状态（data-selected="true"）。
+    /// </summary>
+    private async Task<bool> SwitchConversationAsync(
+        TargetSession session,
+        string cascadeId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(cascadeId)) return false;
+
+        var expr = BuildSwitchConversationExpression(cascadeId);
+        var res = await EvaluateViaCdpAsync(session, expr);
+        if (res is null) return false;
+
+        // 校验切换状态：轮询等待该行变为 data-selected="true"（最多等 800ms，每 100ms 检查一次）
+        var checkExpr = "(function(cid){" +
+            "var r = document.querySelector('[data-testid=\"conversation-row-sidebar\"][data-cascade-id=\"' + cid + '\"]');" +
+            "return r ? (r.getAttribute('data-selected') === 'true') : false;" +
+            "})(" + JsonSerializer.Serialize(cascadeId) + ");";
+
+        for (var i = 0; i < 8; i++)
+        {
+            var checkRes = await EvaluateViaCdpAsync(session, checkExpr);
+            if (checkRes is not null && checkRes.Value.TryGetProperty("result", out var rElem) &&
+                rElem.TryGetProperty("value", out var vElem) && vElem.ValueKind == JsonValueKind.True)
+            {
+                return true;
+            }
+
+            try
+            {
+                await Task.Delay(100, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+        }
+
+        // 若 800ms 内未变为 selected，再次触发一次居中滚动与点击兜底
+        await EvaluateViaCdpAsync(session, expr);
+        try
+        {
+            await Task.Delay(150, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 尝试在当前视图中查找并点击 Submit / Continue 确认按钮（主要解决 ask_permission 单击选项后必须提交的问题）。
+    /// </summary>
+    private async Task<bool> TryClickSubmitButtonAsync(TargetSession session)
+    {
+        var expr = "(function(){" + SubmitApprovalBodyJs + "})();";
+        var res = await EvaluateViaCdpAsync(session, expr);
+        if (res is null) return false;
+        return res.Value.TryGetProperty("result", out var r)
+            && r.TryGetProperty("value", out var v)
+            && v.ValueKind == JsonValueKind.True;
+    }
+
+    /// <summary>
+    /// 尝试聚焦当前审批卡片。若审批卡片存在并成功获得焦点则返回 true，否则返回 false。
+    /// 严禁使用宽泛的通用选择器以避免误聚焦侧边栏或导航按钮。
+    /// </summary>
+    private async Task<bool> FocusApprovalCardIfPresentAsync(TargetSession session)
+    {
+        try
+        {
+            var res = await EvaluateViaCdpAsync(session, FocusApprovalCardJs);
+            if (res is null) return false;
+            return res.Value.TryGetProperty("result", out var r)
+                && r.TryGetProperty("value", out var v)
+                && v.ValueKind == JsonValueKind.True;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 若检测到页面上有意外打开的弹出菜单（例如 Radix/Base UI 下拉菜单），将其安全关闭。
+    /// </summary>
+    private async Task DismissOpenMenusAsync(TargetSession session)
+    {
+        try
+        {
+            await EvaluateViaCdpAsync(session, DismissOpenMenusJs);
+        }
+        catch
+        {
+            // best-effort
+        }
+    }
+
+    /// <summary>
+    /// 清理页面遗留的 data-ag-cooldown 属性，避免旧版本遗留导致任务被忽略。
+    /// </summary>
+    private async Task CleanupLegacyDomAttributesAsync(TargetSession session)
+    {
+        try
+        {
+            await EvaluateViaCdpAsync(session, CleanupLegacyDomJs);
+        }
+        catch
+        {
+            // best-effort
         }
     }
 

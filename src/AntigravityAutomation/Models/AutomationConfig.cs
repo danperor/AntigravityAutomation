@@ -34,4 +34,35 @@ public sealed class AutomationConfig
     /// 默认为内置双目标（Antigravity 与 Antigravity IDE，均启用）。
     /// </summary>
     public List<AppTargetProfile> Targets { get; set; } = AppTargetProfile.CreateDefaults();
+
+    /// <summary>
+    /// 是否开启侧边栏多任务后台调度。若为 true，当后台任务出现待审批/关注指示灯（attention-dot）时，
+    /// 自动切换到该任务进行审批，并在处理完成后自动切回原工作会话。默认 true。
+    /// </summary>
+    public bool EnableBackgroundScheduler { get; set; } = true;
+
+    /// <summary>
+    /// 是否开启 Kimi CLI 终端打断自动审批守护。若为 true，点击“开始监控”总调度按钮时，将自动联动监控运行中的 Kimi CLI 终端并自动应答。默认 true。
+    /// </summary>
+    public bool EnableKimiTerminalWatch { get; set; } = true;
+
+    /// <summary>
+    /// 遇到高危敏感命令被拦截阻塞时，是否发送系统 Toast 通知提醒。默认 true。
+    /// </summary>
+    public bool EnableBlockedNotification { get; set; } = true;
+
+    /// <summary>
+    /// 敏感高危命令黑名单列表。若审批卡片正文包含以下任意关键词或模式（忽略大小写），
+    /// 则跳过自动批准，交由人工确认，防止误执行破坏性指令。
+    /// （注意：format 针对磁盘格式化高危操作，代码/工具格式化如 dotnet format、npm run format、Format-Table 等已智能放行）。
+    /// </summary>
+    public List<string> BlockedCommands { get; set; } = new()
+    {
+        "git rm", "git remove",
+        "rm ", "rmdir",
+        "del ", "erase ",
+        "drop database", "drop table",
+        "truncate table",
+        "format ", "mkfs", "fdisk", "dd if="
+    };
 }
