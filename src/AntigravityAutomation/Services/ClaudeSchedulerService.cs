@@ -31,16 +31,15 @@ public sealed class ClaudeSchedulerService : IClaudeSchedulerService, IDisposabl
         ITerminalInjectionService injectionService,
         ILoggingService loggingService)
     {
-        _injectionService = injectionService ?? throw new ArgumentNullException(nameof(injectionService));
-        _loggingService = loggingService ?? throw new ArgumentNullException(nameof(loggingService));
+        ArgumentNullException.ThrowIfNull(injectionService);
+        _injectionService = injectionService;
+        ArgumentNullException.ThrowIfNull(loggingService);
+        _loggingService = loggingService;
     }
 
     public void StartSchedule(ClaudeScheduleConfig config)
     {
-        if (config == null)
-        {
-            throw new ArgumentNullException(nameof(config));
-        }
+        ArgumentNullException.ThrowIfNull(config);
 
         CancelSchedule(); // 先取消已有任务
 

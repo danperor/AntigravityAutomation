@@ -49,12 +49,17 @@ public sealed class LoggingService : ILoggingService, IDisposable
         const string outputTemplate =
             "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff}] [{Level:u3}] [Step:{Step}] {Message:lj}{NewLine}{Exception}";
 
+        var logDir = System.IO.Path.Combine(AppContext.BaseDirectory, "logs");
+        System.IO.Directory.CreateDirectory(logDir);
+        var logPath = System.IO.Path.Combine(logDir, "automation.log");
+
         _logger = new LoggerConfiguration()
             .MinimumLevel.Debug()
             .WriteTo.Async(a => a.File(
-                path: "logs/automation.log",
+                path: logPath,
                 rollingInterval: RollingInterval.Day,
                 outputTemplate: outputTemplate,
+                formatProvider: System.Globalization.CultureInfo.InvariantCulture,
                 encoding: System.Text.Encoding.UTF8,
                 shared: true))
             .CreateLogger();
@@ -71,7 +76,7 @@ public sealed class LoggingService : ILoggingService, IDisposable
     /// </summary>
     /// <param name="message">人类可读的描述性消息，须标注"是什么"与"在做什么"。</param>
     /// <param name="step">当前自动化步骤名（如"启动应用"），可为空表示非步骤日志。</param>
-    public void LogInfo(string message, string? step = null)
+    public void LogInfo(string message, string? stepName = null)
     {
         if (string.IsNullOrEmpty(message))
         {
@@ -79,28 +84,28 @@ public sealed class LoggingService : ILoggingService, IDisposable
         }
 
         // 使用 ForContext 注入 Step 属性，使输出模板中的 {Step} 占位符能取到步骤名。
-        var contextualLogger = GetContextualLogger(step);
+        var contextualLogger = GetContextualLogger(stepName);
         contextualLogger.Information(message);
 
-        PushLogEntry(LogEntry.Info(message, step));
+        PushLogEntry(LogEntry.Info(message, stepName));
     }
 
     /// <summary>
     /// 记录一条 WARN 级别日志。同时写入 Serilog 文件与界面订阅流。
     /// </summary>
     /// <param name="message">人类可读的描述性消息，说明告警对象与原因。</param>
-    /// <param name="step">当前自动化步骤名，可为空。</param>
-    public void LogWarning(string message, string? step = null)
+    /// <param name="stepName">当前自动化步骤名，可为空。</param>
+    public void LogWarning(string message, string? stepName = null)
     {
         if (string.IsNullOrEmpty(message))
         {
             return;
         }
 
-        var contextualLogger = GetContextualLogger(step);
+        var contextualLogger = GetContextualLogger(stepName);
         contextualLogger.Warning(message);
 
-        PushLogEntry(LogEntry.Warn(message, step));
+        PushLogEntry(LogEntry.Warn(message, stepName));
     }
 
     /// <summary>
@@ -109,16 +114,16 @@ public sealed class LoggingService : ILoggingService, IDisposable
     /// 同时在面向界面的 LogEntry.Message 中附加简要异常类型与消息，便于用户快速识别。
     /// </summary>
     /// <param name="message">人类可读的描述性消息，说明错误对象与失败原因。</param>
-    /// <param name="step">当前自动化步骤名，可为空。</param>
+    /// <param name="stepName">当前自动化步骤名，可为空。</param>
     /// <param name="ex">关联异常实例，可为空。</param>
-    public void LogError(string message, string? step = null, Exception? ex = null)
+    public void LogError(string message, string? stepName = null, Exception? ex = null)
     {
         if (string.IsNullOrEmpty(message))
         {
             return;
         }
 
-        var contextualLogger = GetContextualLogger(step);
+        var contextualLogger = GetContextualLogger(stepName);
         if (ex is not null)
         {
             // Serilog 在传入异常时会自动将其 ToString 填充到模板的 {Exception} 占位符。
@@ -134,7 +139,7 @@ public sealed class LoggingService : ILoggingService, IDisposable
             ? $"{message} | 异常: {ex.GetType().Name}: {ex.Message}"
             : message;
 
-        PushLogEntry(LogEntry.Error(displayMessage, step));
+        PushLogEntry(LogEntry.Error(displayMessage, stepName));
     }
 
     /// <summary>

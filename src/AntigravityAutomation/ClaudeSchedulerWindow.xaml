@@ -5,10 +5,11 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="clr-namespace:AntigravityAutomation.ViewModels"
         mc:Ignorable="d"
-        Title="CLI 工具终端定时调度器"
-        Height="650" Width="580"
-        MinHeight="560" MinWidth="520"
+        Title="CLI 终端调度与智能审批 (Claude / Kimi Code)"
+        Height="680" Width="600"
+        MinHeight="580" MinWidth="540"
         WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
         Background="#181825"
         Foreground="#F0F0F0"
         FontFamily="Microsoft YaHei UI, Segoe UI, sans-serif">
@@ -84,6 +85,11 @@
                     <DropShadowEffect Color="Black" Opacity="0.25" BlurRadius="8" ShadowDepth="2" Direction="270" />
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.55" />
+                </Trigger>
+            </Style.Triggers>
         </Style>
 
         <!-- ════════════════════════ 现代深色输入框 ════════════════════════ -->
@@ -450,6 +456,13 @@
                             <Trigger Property="IsPressed" Value="True">
                                 <Setter TargetName="btnBorder" Property="Background" Value="#252535" />
                             </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="btnBorder" Property="Background" Value="#232332" />
+                                <Setter TargetName="btnBorder" Property="BorderBrush" Value="#2E2E3E" />
+                                <Setter TargetName="btnBorder" Property="Opacity" Value="0.45" />
+                                <Setter Property="Foreground" Value="#6B7280" />
+                                <Setter Property="Cursor" Value="Arrow" />
+                            </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -487,6 +500,13 @@
                             <Trigger Property="IsPressed" Value="True">
                                 <Setter TargetName="chipBorder" Property="Background" Value="#222232" />
                             </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="chipBorder" Property="Background" Value="#222232" />
+                                <Setter TargetName="chipBorder" Property="BorderBrush" Value="#2E2E3E" />
+                                <Setter TargetName="chipBorder" Property="Opacity" Value="0.45" />
+                                <Setter Property="Foreground" Value="#6B7280" />
+                                <Setter Property="Cursor" Value="Arrow" />
+                            </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -513,9 +533,9 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
-                    <TextBlock Text="⏱️ CLI 终端定时指令调度器 (Claude / Kimi Code)"
+                    <TextBlock Text="⏱️ CLI 终端定时调度与智能审批 (Claude / Kimi Code)"
                                FontSize="15" FontWeight="Bold" Foreground="#FFFFFF" />
-                    <TextBlock Text="精准绑定 Claude 或 Kimi Code 终端，在套餐额度重置时自动唤醒并注入指令"
+                    <TextBlock Text="精准绑定终端：支持额度重置定时唤醒，以及 Kimi 选项打断自动获焦与一键审批"
                                FontSize="11.5" Foreground="{StaticResource MutedTextBrush}" Margin="0,3,0,0" />
                 </StackPanel>
                 <Border Grid.Column="1" Background="#161622" BorderBrush="#35354D" BorderThickness="1"
@@ -529,9 +549,9 @@
 
         <!-- ════════════════ 主配置滚动面板 ════════════════ -->
         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
-            <StackPanel Orientation="Vertical" IsEnabled="{Binding IsNotRunning}">
+            <StackPanel Orientation="Vertical">
 
-                <!-- 1. 目标终端选择 -->
+                <!-- 1. 目标终端选择 (无论是否正在定时均可查看与刷新) -->
                 <Border Style="{StaticResource SectionCardStyle}">
                     <StackPanel>
                         <!-- 目标 CLI 工具类型切换行 -->
@@ -583,8 +603,179 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 2. 定时方式配置 -->
-                <Border Style="{StaticResource SectionCardStyle}">
+                <!-- 1.5 Kimi 终端打断智能应答与自动审批卡片 (当选择 Kimi Code 时呈现，无论定时中均完全可用！) -->
+                <Border Style="{StaticResource SectionCardStyle}"
+                        BorderBrush="#3B82F6" BorderThickness="1.2"
+                        Visibility="{Binding IsKimiTarget, Converter={StaticResource BoolToVis}}">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="⚡ Kimi 终端打断智能应答与自动审批"
+                                           FontWeight="Bold" FontSize="13.5" Foreground="#60A5FA" />
+                                <TextBlock Text="全自动侦测打断：后台无打扰静默注入优先 (零夺焦/零切屏)；前台回退支持 2.5秒深度避峰与 IME 输入法保护"
+                                           FontSize="11" Foreground="{StaticResource MutedTextBrush}" Margin="0,3,0,0" />
+                            </StackPanel>
+                            <!-- 监控守护状态微胶囊 -->
+                            <Border Grid.Column="1" CornerRadius="10" Padding="10,3" VerticalAlignment="Center">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Background" Value="#252538" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsKimiWatching}" Value="True">
+                                                <Setter Property="Background" Value="#1E3A8A" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <TextBlock FontSize="11" FontWeight="SemiBold">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Text" Value="⚪ 守护已暂停" />
+                                            <Setter Property="Foreground" Value="#9CA3AF" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsKimiWatching}" Value="True">
+                                                    <Setter Property="Text" Value="🟢 自动守护中 (实时扫描)" />
+                                                    <Setter Property="Foreground" Value="#93C5FD" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Border>
+                        </Grid>
+
+                        <!-- 执行策略单选 -->
+                        <Border Background="#1A1A28" CornerRadius="6" Padding="10,8" Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="执行策略选择（选项 2 适合无人值守，选项 1 适合严格单步确认）："
+                                           FontSize="11.5" FontWeight="SemiBold" Foreground="#E2E8F0" Margin="0,0,0,8" />
+
+                                <RadioButton IsChecked="{Binding IsKimiOption2Selected}" GroupName="KimiOptionChoiceGroup" Margin="0,0,0,8">
+                                    <StackPanel>
+                                        <TextBlock Text="选项 2: Approve for this session (当前会话一直批准 - 推荐)"
+                                                   FontWeight="SemiBold" Foreground="#FFFFFF" />
+                                        <TextBlock Text="★ 一劳永逸，当前会话后续命令不再打断，全自动流畅运行，避免频繁争抢窗口焦点"
+                                                   FontSize="11" Foreground="#9CA3AF" Margin="0,2,0,0" />
+                                    </StackPanel>
+                                </RadioButton>
+
+                                <RadioButton IsChecked="{Binding IsKimiOption1Selected}" GroupName="KimiOptionChoiceGroup" Margin="0,0,0,2">
+                                    <StackPanel>
+                                        <TextBlock Text="选项 1: Approve once (仅批准本次单条命令)"
+                                                   FontWeight="SemiBold" Foreground="#FFFFFF" />
+                                        <TextBlock Text="★ 粒度最细、最高安全性，后续每条命令均需由工具或人工再次批准"
+                                                   FontSize="11" Foreground="#9CA3AF" Margin="0,2,0,0" />
+                                    </StackPanel>
+                                </RadioButton>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Kimi 自动守护总开关主按钮 -->
+                        <Grid Margin="0,4,0,10">
+                            <!-- 未启动时显示：绿色大按钮 -->
+                            <Button Content="🟢 启动 Kimi 自动审批守护 (转入后台运行)"
+                                    Command="{Binding ToggleKimiWatchingCommand}"
+                                    Visibility="{Binding IsKimiNotWatching, Converter={StaticResource BoolToVis}}"
+                                    Height="38" Background="#16A34A" Foreground="#FFFFFF"
+                                    FontWeight="Bold" FontSize="13" BorderThickness="0" Cursor="Hand"
+                                    ToolTip="点击立即在后台启动对所选 Kimi 终端的实时监控，遇到打断自动执行所选策略">
+                                <Button.Template>
+                                    <ControlTemplate TargetType="Button">
+                                        <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6">
+                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="b" Property="Background" Value="#22C55E" />
+                                            </Trigger>
+                                            <Trigger Property="IsEnabled" Value="False">
+                                                <Setter TargetName="b" Property="Background" Value="#2D2D42" />
+                                                <Setter TargetName="b" Property="Opacity" Value="0.45" />
+                                                <Setter Property="Foreground" Value="#6B7280" />
+                                                <Setter Property="Cursor" Value="Arrow" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Button.Template>
+                            </Button>
+
+                            <!-- 开启中时显示：红色停止大按钮 -->
+                            <Button Content="⏹️ 停止 Kimi 自动审批守护"
+                                    Command="{Binding ToggleKimiWatchingCommand}"
+                                    Visibility="{Binding IsKimiWatching, Converter={StaticResource BoolToVis}}"
+                                    Height="38" Background="#DC2626" Foreground="#FFFFFF"
+                                    FontWeight="Bold" FontSize="13" BorderThickness="0" Cursor="Hand"
+                                    ToolTip="点击立即停止对 Kimi 终端的打断监控">
+                                <Button.Template>
+                                    <ControlTemplate TargetType="Button">
+                                        <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6">
+                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="b" Property="Background" Value="#EF4444" />
+                                            </Trigger>
+                                            <Trigger Property="IsEnabled" Value="False">
+                                                <Setter TargetName="b" Property="Background" Value="#2D2D42" />
+                                                <Setter TargetName="b" Property="Opacity" Value="0.45" />
+                                                <Setter Property="Foreground" Value="#6B7280" />
+                                                <Setter Property="Cursor" Value="Arrow" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Button.Template>
+                            </Button>
+                        </Grid>
+
+                        <!-- 自动守护与快捷键 (主功能) -->
+                        <CheckBox IsChecked="{Binding EnableKimiAutoWatch}"
+                                  Content="开启后台自动监控守护 (全天候检测打断并静默审批 - 无论定时中或普通工作均生效)"
+                                  Margin="0,0,0,4" FontWeight="SemiBold" />
+                        <TextBlock Text="★ 核心推荐：开启后进入无人值守状态，Kimi 弹出提示时自动识别并输入，无需点击任何按钮！"
+                                   FontSize="11" Foreground="#38BDF8" Margin="24,0,0,8" />
+
+                        <CheckBox IsChecked="{Binding RestorePreviousFocus}"
+                                  Content="前台回退时自动恢复原工作窗口焦点 (继续您当前正在进行的工作，零打扰)"
+                                  Margin="0,0,0,6" FontWeight="SemiBold"
+                                  ToolTip="若静默注入未被识别而回退前台时，在输入选项后瞬间将键盘焦点原路切回您原先正在使用的代码编辑器或浏览器" />
+
+                        <Border Background="#161622" CornerRadius="4" Padding="8,5" Margin="0,0,0,10">
+                            <TextBlock Text="⌨️ 全局热键: Ctrl + Alt + A (在任何工作窗口中盲按，均可立即唤醒终端审批并切回)"
+                                       FontSize="11" Foreground="#93C5FD" />
+                        </Border>
+
+                        <!-- 手动应急/调试按钮行 (备用) -->
+                        <TextBlock Text="▼ 手动应急执行 (开启上方自动守护后无需点击，仅供调试或即时手动审批)："
+                                   FontSize="11" Foreground="#9CA3AF" Margin="2,0,0,6" />
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Button Grid.Column="0"
+                                    Content="⚡ 手动应急批准: 选项 2 (会话级)"
+                                    Command="{Binding QuickApproveOption2Command}"
+                                    Height="32" Margin="0,0,5,0"
+                                    Background="#1E40AF" Foreground="#FFFFFF" FontWeight="SemiBold" FontSize="11"
+                                    BorderThickness="0" Cursor="Hand"
+                                    ToolTip="【手动应急】立即强力唤醒目标终端窗口，输入 2 并按回车确认" />
+                            <Button Grid.Column="1"
+                                    Content="⚡ 手动应急批准: 选项 1 (单次)"
+                                    Command="{Binding QuickApproveOption1Command}"
+                                    Height="32" Margin="5,0,0,0"
+                                    Background="#374151" Foreground="#FFFFFF" FontWeight="SemiBold" FontSize="11"
+                                    BorderThickness="0" Cursor="Hand"
+                                    ToolTip="【手动应急】立即强力唤醒目标终端窗口，输入 1 并按回车确认" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- 2. 定时方式配置 (仅在定时未运行前可编辑) -->
+                <Border Style="{StaticResource SectionCardStyle}" IsEnabled="{Binding IsNotRunning}">
                     <StackPanel>
                         <TextBlock Text="2. 定时触发方式"
                                    FontWeight="SemiBold" FontSize="13" Foreground="#FFFFFF" Margin="0,0,0,10" />
@@ -645,14 +836,22 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 3. 发送指令与执行选项 -->
-                <Border Style="{StaticResource SectionCardStyle}" Margin="0,0,0,4">
+                <!-- 3. 发送指令与执行选项 (仅在定时未运行前可编辑) -->
+                <Border Style="{StaticResource SectionCardStyle}" Margin="0,0,0,4" IsEnabled="{Binding IsNotRunning}">
                     <StackPanel>
                         <TextBlock Text="3. 注入指令内容"
                                    FontWeight="SemiBold" FontSize="13" Foreground="#FFFFFF" Margin="0,0,0,8" />
                         <TextBox Text="{Binding CommandText, UpdateSourceTrigger=PropertyChanged}"
-                                 Height="36" VerticalContentAlignment="Center" Margin="0,0,0,10"
+                                 Height="36" VerticalContentAlignment="Center" Margin="0,0,0,6"
                                  ToolTip="到达定时时间后将自动输入到目标终端中的指令内容" />
+
+                        <!-- 常用指令快捷预设 -->
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                            <TextBlock Text="指令快捷预设：" FontSize="11" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center" />
+                            <Button Content="选项 2 (会话批准)" Style="{StaticResource PresetChipStyle}" Click="PresetKimiSession_Click" />
+                            <Button Content="选项 1 (单次批准)" Style="{StaticResource PresetChipStyle}" Click="PresetKimiOnce_Click" />
+                            <Button Content="继续 (额度恢复)" Style="{StaticResource PresetChipStyle}" Click="PresetContinue_Click" />
+                        </StackPanel>
 
                         <CheckBox IsChecked="{Binding AutoPressEnter}"
                                   Content="发送完成后自动按回车键 (Enter) 提交"
@@ -678,62 +877,86 @@
                 </Grid.ColumnDefinitions>
 
                 <!-- 状态提示 -->
-                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
                     <TextBlock Text="{Binding StatusMessage}"
                                Foreground="{StaticResource MutedTextBrush}"
                                FontSize="12" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
 
-                <!-- 中止按钮（运行中可见） -->
-                <Button Grid.Column="1"
-                        Content="⏹️ 中止定时"
-                        Command="{Binding CancelScheduleCommand}"
-                        Visibility="{Binding IsRunning, Converter={StaticResource BoolToVis}}"
-                        Height="36" Padding="14,4" Margin="6,0"
-                        Background="#B91C1C" Foreground="#FFFFFF"
-                        BorderThickness="0" Cursor="Hand" FontWeight="SemiBold">
-                    <Button.Template>
-                        <ControlTemplate TargetType="Button">
-                            <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
-                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="b" Property="Background" Value="#DC2626" />
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Button.Template>
-                </Button>
+                <!-- 定时调度核心操作主按钮（原地互斥切换）：运行中切换为红色中止，未运行时显示绿色启动 -->
+                <Grid Grid.Column="1" Margin="4,0">
+                    <!-- 中止按钮（运行中可见） -->
+                    <Button Content="⏹️ 中止定时"
+                            Command="{Binding CancelScheduleCommand}"
+                            Visibility="{Binding IsRunning, Converter={StaticResource BoolToVis}}"
+                            Height="36" Padding="18,4"
+                            Background="#B91C1C" Foreground="#FFFFFF"
+                            BorderThickness="0" Cursor="Hand" FontWeight="SemiBold" FontSize="13"
+                            ToolTip="中止当前正在运行的定时唤醒与倒计时调度任务">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="b" Property="Background" Value="#DC2626" />
+                                    </Trigger>
+                                    <Trigger Property="IsEnabled" Value="False">
+                                        <Setter TargetName="b" Property="Background" Value="#2D2D42" />
+                                        <Setter TargetName="b" Property="Opacity" Value="0.45" />
+                                        <Setter Property="Foreground" Value="#6B7280" />
+                                        <Setter Property="Cursor" Value="Arrow" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
 
-                <!-- 启动按钮 -->
+                    <!-- 启动按钮（未运行时可见） -->
+                    <Button Content="🚀 启动定时并转入后台"
+                            Command="{Binding StartScheduleCommand}"
+                            Visibility="{Binding IsNotRunning, Converter={StaticResource BoolToVis}}"
+                            Height="36" Padding="18,4"
+                            Background="{StaticResource AccentGreenBrush}"
+                            Foreground="#FFFFFF" FontWeight="Bold" FontSize="13"
+                            BorderThickness="0" Cursor="Hand"
+                            ToolTip="针对所选终端启动倒计时/定时唤醒任务（到期自动输入下方配置的指令，如配额重置自动输入'继续'）">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="b" Property="Background" Value="{StaticResource AccentGreenHoverBrush}" />
+                                    </Trigger>
+                                    <Trigger Property="IsEnabled" Value="False">
+                                        <Setter TargetName="b" Property="Background" Value="#2D2D42" />
+                                        <Setter TargetName="b" Property="Opacity" Value="0.45" />
+                                        <Setter Property="Foreground" Value="#6B7280" />
+                                        <Setter Property="Cursor" Value="Arrow" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                </Grid>
+
+                <!-- 打开日志目录按钮 -->
                 <Button Grid.Column="2"
-                        Content="🚀 启动定时并转入后台"
-                        Command="{Binding StartScheduleCommand}"
-                        Height="36" Padding="16,4"
-                        Background="{StaticResource AccentGreenBrush}"
-                        Foreground="#FFFFFF" FontWeight="Bold" FontSize="13"
-                        BorderThickness="0" Cursor="Hand">
-                    <Button.Template>
-                        <ControlTemplate TargetType="Button">
-                            <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
-                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="b" Property="Background" Value="{StaticResource AccentGreenHoverBrush}" />
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Button.Template>
-                </Button>
+                        Content="📂 打开日志"
+                        Click="OpenLogDirButton_Click"
+                        Style="{StaticResource SmallBtnStyle}"
+                        Height="36" Padding="12,4" Margin="6,0,0,0"
+                        ToolTip="打开本地日志与审计历史文件夹 (logs/)" />
 
                 <!-- 关闭窗口按钮 -->
                 <Button Grid.Column="3"
                         Content="关闭"
                         Click="CloseButton_Click"
                         Style="{StaticResource SmallBtnStyle}"
-                        Height="36" Padding="14,4" Margin="8,0,0,0" />
+                        Height="36" Padding="14,4" Margin="6,0,0,0" />
             </Grid>
         </Border>
     </Grid>

@@ -267,108 +267,168 @@
                             MinWidth="160"
                             Margin="0,0,10,0"
                             Command="{Binding RunAutomationCommand}"
-                            ToolTip="持续监控匹配的交互项并自动按 Enter 确认" />
+                            ToolTip="开始持续监控 Antigravity 与 Antigravity IDE 交互项并自动确认" />
                     <Button x:Name="StopButton"
                             Content="■ 停止"
                             Style="{StaticResource StopButtonStyle}"
                             MinWidth="100"
                             Command="{Binding StopCommand}"
-                            ToolTip="停止当前正在执行的监控" />
-                    <!-- ⏱️ CLI 工具终端定时调度器入口按钮 -->
+                            ToolTip="停止全部目标监控" />
+                    <!-- ⏱️ CLI 工具终端调度与智能审批入口按钮 -->
                     <Button x:Name="OpenClaudeSchedulerButton"
-                            Content="⏱️ CLI 终端定时"
+                            Content="⏱️ CLI 终端调度与审批"
                             Style="{StaticResource SecondaryButtonStyle}"
-                            MinWidth="150"
+                            MinWidth="160"
                             Margin="10,0,0,0"
                             Click="OpenClaudeSchedulerButton_Click"
-                            ToolTip="打开独立配置弹窗：在指定时间或倒计时后自动向运行中的 Claude / Kimi Code 终端注入指令并按回车" />
+                            ToolTip="打开独立配置弹窗：支持终端定时唤醒，以及 Kimi 选项打断自动获焦与一键审批" />
                 </StackPanel>
 
-                <!-- 统计信息行 -->
-                <Grid Margin="0,0,0,12">
+                <!-- 目标工具独立监控状态区域（分别展示 Antigravity 与 Antigravity IDE 的连接、监控与次数） -->
+                <Grid Margin="0,0,0,6">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-
-                    <!-- 确认次数 -->
-                    <StackPanel Grid.Column="0" Orientation="Horizontal">
-                        <TextBlock Text="确认次数: " Foreground="{StaticResource MutedTextBrush}"
-                                   VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding ConfirmationCount}"
-                                   FontWeight="Bold" FontSize="15"
-                                   Foreground="{StaticResource AccentGreenBrush}"
-                                   VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="工具监控状态" FontWeight="SemiBold" FontSize="13" Foreground="#F0F0F0" VerticalAlignment="Center" />
+                        <TextBlock Text="（独立连接 · 独立监控 · 独立计数）" FontSize="11" Foreground="{StaticResource MutedTextBrush}" Margin="6,0,0,0" VerticalAlignment="Center" />
                     </StackPanel>
-
-                    <!-- 监控目标状态摘要（各目标名称:端口✓/等待中） -->
-                    <StackPanel Grid.Column="1" Orientation="Horizontal">
-                        <TextBlock Text="目标: " Foreground="{StaticResource MutedTextBrush}"
-                                   VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding TargetSummary}"
-                                   FontWeight="Bold" FontSize="12"
-                                   Foreground="{StaticResource AccentBlueBrush}"
-                                   VerticalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis"
-                                   ToolTip="{Binding TargetSummary}" />
-                    </StackPanel>
-
-                    <!-- 连接状态 -->
-                    <StackPanel Grid.Column="2" Orientation="Horizontal">
-                        <TextBlock Text="连接: " Foreground="{StaticResource MutedTextBrush}"
-                                   VerticalAlignment="Center" />
-                        <Ellipse Width="10" Height="10" Margin="4,0,4,0"
-                                 VerticalAlignment="Center">
-                            <Ellipse.Style>
-                                <Style TargetType="Ellipse">
-                                    <Setter Property="Fill" Value="{StaticResource MutedTextBrush}" />
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding IsConnected}" Value="True">
-                                            <Setter Property="Fill" Value="{StaticResource AccentGreenBrush}" />
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </Ellipse.Style>
-                        </Ellipse>
-                        <TextBlock VerticalAlignment="Center">
-                            <TextBlock.Style>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="Text" Value="未连接" />
-                                    <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}" />
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding IsConnected}" Value="True">
-                                            <Setter Property="Text" Value="已连接" />
-                                            <Setter Property="Foreground" Value="{StaticResource AccentGreenBrush}" />
-                                            <Setter Property="FontWeight" Value="Bold" />
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </TextBlock.Style>
-                        </TextBlock>
-                    </StackPanel>
-
-                    <!-- 运行状态 -->
-                    <StackPanel Grid.Column="3" Orientation="Horizontal">
-                        <TextBlock Text="运行: " Foreground="{StaticResource MutedTextBrush}"
-                                   VerticalAlignment="Center" />
-                        <TextBlock VerticalAlignment="Center" FontWeight="Bold">
-                            <TextBlock.Style>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="Text" Value="空闲" />
-                                    <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}" />
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding IsRunning}" Value="True">
-                                            <Setter Property="Text" Value="监控中" />
-                                            <Setter Property="Foreground" Value="{StaticResource AccentGreenBrush}" />
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </TextBlock.Style>
-                        </TextBlock>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="累计总确认: " Foreground="{StaticResource MutedTextBrush}" FontSize="12" VerticalAlignment="Center" />
+                        <TextBlock Text="{Binding ConfirmationCount}" FontWeight="Bold" FontSize="14" Foreground="{StaticResource AccentGreenBrush}" VerticalAlignment="Center" />
+                        <TextBlock Text=" 次" Foreground="{StaticResource MutedTextBrush}" FontSize="11" VerticalAlignment="Center" Margin="2,0,0,0" />
                     </StackPanel>
                 </Grid>
+
+                <ItemsControl ItemsSource="{Binding TargetStatuses}" Margin="0,0,0,10">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <UniformGrid Columns="2" />
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate DataType="{x:Type vm:TargetStatusItem}">
+                            <Border Background="#232336"
+                                    BorderBrush="#3D3D54"
+                                    BorderThickness="1"
+                                    CornerRadius="6"
+                                    Padding="12,10"
+                                    Margin="4,0,4,0">
+                                <Grid>
+                                    <Grid.RowDefinitions>
+                                        <!-- 第 0 行：工具名称 + 调试重启按钮 -->
+                                        <RowDefinition Height="Auto" />
+                                        <!-- 第 1 行：连接状态 -->
+                                        <RowDefinition Height="Auto" />
+                                        <!-- 第 2 行：监控状态与监控次数 -->
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <!-- 第 0 行：卡片头部（工具名 + 调试重启） -->
+                                    <Grid Grid.Row="0" Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <!-- 工具图标与名称 -->
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding IconText}" FontSize="13" Foreground="{StaticResource AccentBlueBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="{Binding TargetName}" FontWeight="Bold" FontSize="13" Foreground="#FFFFFF" VerticalAlignment="Center" />
+                                        </StackPanel>
+
+                                        <!-- 调试重启按钮 -->
+                                        <Button Grid.Column="1"
+                                                Content="调试重启"
+                                                Command="{Binding RestartCommand}"
+                                                Style="{StaticResource SecondaryButtonStyle}"
+                                                Height="22" FontSize="11" Padding="8,0"
+                                                ToolTip="以 --remote-debugging-port 调试模式重启该应用" />
+                                    </Grid>
+
+                                    <!-- 分割线 -->
+                                    <Border Grid.Row="0" VerticalAlignment="Bottom" Height="1" Background="#32324A" Margin="0,0,0,0" />
+
+                                    <!-- 第 1 行：连接状态 -->
+                                    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,7,0,5" VerticalAlignment="Center">
+                                        <TextBlock Text="连接: " Foreground="{StaticResource MutedTextBrush}" FontSize="12" VerticalAlignment="Center" />
+                                        <Ellipse Width="8" Height="8" Margin="2,0,5,0" VerticalAlignment="Center">
+                                            <Ellipse.Style>
+                                                <Style TargetType="Ellipse">
+                                                    <Setter Property="Fill" Value="{StaticResource MutedTextBrush}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsConnected}" Value="True">
+                                                            <Setter Property="Fill" Value="{StaticResource AccentGreenBrush}" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Ellipse.Style>
+                                        </Ellipse>
+                                        <TextBlock Text="{Binding ConnectionStatusText}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding ConnectionStatusText}">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsConnected}" Value="True">
+                                                            <Setter Property="Foreground" Value="{StaticResource AccentGreenBrush}" />
+                                                            <Setter Property="FontWeight" Value="SemiBold" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                    </StackPanel>
+
+                                    <!-- 第 2 行：是否监控 + 监控次数 -->
+                                    <Grid Grid.Row="2" Margin="0,2,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <!-- 是否监控 -->
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="监控: " Foreground="{StaticResource MutedTextBrush}" FontSize="12" VerticalAlignment="Center" />
+                                            <Ellipse Width="8" Height="8" Margin="2,0,5,0" VerticalAlignment="Center">
+                                                <Ellipse.Style>
+                                                    <Style TargetType="Ellipse">
+                                                        <Setter Property="Fill" Value="{StaticResource MutedTextBrush}" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsMonitoring}" Value="True">
+                                                                <Setter Property="Fill" Value="{StaticResource AccentGreenBrush}" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Ellipse.Style>
+                                            </Ellipse>
+                                            <TextBlock Text="{Binding MonitoringStatusText}" FontSize="12" VerticalAlignment="Center">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsMonitoring}" Value="True">
+                                                                <Setter Property="Foreground" Value="{StaticResource AccentGreenBrush}" />
+                                                                <Setter Property="FontWeight" Value="SemiBold" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </StackPanel>
+
+                                        <!-- 监控次数 -->
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="监控次数: " Foreground="{StaticResource MutedTextBrush}" FontSize="12" VerticalAlignment="Center" />
+                                            <TextBlock Text="{Binding ConfirmationCount}" FontWeight="Bold" FontSize="14" Foreground="{StaticResource AccentGreenBrush}" VerticalAlignment="Center" />
+                                            <TextBlock Text=" 次" Foreground="{StaticResource MutedTextBrush}" FontSize="11" VerticalAlignment="Center" Margin="2,0,0,0" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
 
                 <!-- 高级设置（可折叠） -->
                 <Expander Header="▸ 高级设置"
@@ -378,6 +438,10 @@
                           Padding="0">
                     <Grid Margin="0,8,0,0">
                         <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
@@ -450,20 +514,76 @@
                                    Text="应用路径："
                                    Foreground="{StaticResource MutedTextBrush}"
                                    VerticalAlignment="Center"
-                                   Margin="0,0,8,0" />
+                                   Margin="0,0,8,6" />
                         <TextBox Grid.Row="2" Grid.Column="1"
                                  x:Name="AppPathTextBox"
                                  Style="{StaticResource DarkTextBoxStyle}"
                                  Text="{Binding AppExecutablePath, UpdateSourceTrigger=PropertyChanged}"
-                                 Margin="0,0,8,0"
+                                 Margin="0,0,8,6"
                                  ToolTip="Antigravity IDE 可执行文件绝对路径（供元素探索使用）" />
                         <Button Grid.Row="2" Grid.Column="2" Grid.ColumnSpan="2"
                                 x:Name="BrowseButton"
                                 Content="浏览..."
                                 Style="{StaticResource SecondaryButtonStyle}"
-                                Margin="0,0,0,0"
+                                Margin="0,0,0,6"
                                 Click="BrowseButton_Click"
                                 ToolTip="选择 Antigravity 可执行文件" />
+
+                        <!-- 第 3 行：多任务侧边栏调度 -->
+                        <TextBlock Grid.Row="3" Grid.Column="0"
+                                   Text="多任务调度："
+                                   Foreground="{StaticResource MutedTextBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,8,6" />
+                        <CheckBox Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3"
+                                  Content="自动切换并审批后台任务（侧边栏调度，审批后自动切回原工作会话）"
+                                  IsChecked="{Binding EnableBackgroundScheduler}"
+                                  Foreground="#E0E0E0"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,0,6"
+                                  ToolTip="开启后，当侧边栏后台任务出现待审批/提示时，自动切入执行审批并立即恢复原会话" />
+
+
+
+                        <!-- 第 4 行：Kimi CLI 终端联动 -->
+                        <TextBlock Grid.Row="4" Grid.Column="0"
+                                   Text="Kimi 联动："
+                                   Foreground="{StaticResource MutedTextBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,8,6" />
+                        <CheckBox Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="3"
+                                  Content="自动联动监控运行中的 Kimi CLI 终端打断并执行审批 (Zero Focus Stealing 静默模式)"
+                                  IsChecked="{Binding EnableKimiTerminalWatch}"
+                                  Foreground="#E0E0E0"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,0,6"
+                                  ToolTip="开启后，点击开始监控将同步后台守护运行中的 Kimi Code 终端，自动响应选项打断" />
+
+                        <!-- 第 5 行：高危命令拦截黑名单 -->
+                        <TextBlock Grid.Row="5" Grid.Column="0"
+                                   Text="高危拦截："
+                                   Foreground="{StaticResource MutedTextBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,8,0" />
+                        <TextBox Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="3"
+                                 Style="{StaticResource DarkTextBoxStyle}"
+                                 Text="{Binding BlockedCommandsText, UpdateSourceTrigger=PropertyChanged}"
+                                 Margin="0,0,0,6"
+                                 ToolTip="敏感高危命令黑名单（逗号分隔）。包含这些关键词的操作将跳过自动批准，交由人工确认。" />
+
+                        <!-- 第 6 行：高危阻塞 Toast 通知提醒 -->
+                        <TextBlock Grid.Row="6" Grid.Column="0"
+                                   Text="阻塞通知："
+                                   Foreground="{StaticResource MutedTextBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,8,0" />
+                        <CheckBox Grid.Row="6" Grid.Column="1" Grid.ColumnSpan="3"
+                                  Content="高危命令阻塞时发送系统 Toast 通知提醒 (推荐开启，支持点击直达)"
+                                  IsChecked="{Binding EnableBlockedNotification}"
+                                  Foreground="#E0E0E0"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,0,0"
+                                  ToolTip="当自动确认工具检测到高危命令并暂停批准等待人工核对时，向 Windows 发送横幅通知与提示音" />
                     </Grid>
                 </Expander>
             </StackPanel>
@@ -591,13 +711,23 @@
                                FontSize="13" FontWeight="SemiBold"
                                Foreground="#F0F0F0"
                                VerticalAlignment="Center" />
-                    <Button Grid.Column="1"
-                            x:Name="ClearLogButton"
-                            Content="清空日志"
-                            Style="{StaticResource SecondaryButtonStyle}"
-                            Height="26"
-                            Click="ClearLogButton_Click"
-                            ToolTip="清空当前显示的所有日志条目" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal">
+                        <Button x:Name="OpenLogDirButton"
+                                Content="📂 打开日志目录"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Height="26"
+                                Padding="10,0"
+                                Margin="0,0,8,0"
+                                FontSize="12"
+                                Click="OpenLogDirButton_Click"
+                                ToolTip="打开本地日志与审计记录文件夹 (logs/automation.log &amp; approvals.jsonl)" />
+                        <Button x:Name="ClearLogButton"
+                                Content="清空日志"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Height="26"
+                                Click="ClearLogButton_Click"
+                                ToolTip="清空当前显示的所有日志条目" />
+                    </StackPanel>
                 </Grid>
 
                 <!-- 日志列表：终端风格等宽字体 + 级别着色 -->

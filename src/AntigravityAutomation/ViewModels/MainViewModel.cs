@@ -28,8 +28,15 @@ namespace AntigravityAutomation.ViewModels;
 /// <summary>
 /// 主视图模型。聚合后台服务，向界面提供配置绑定、命令与实时日志/状态/审批历史流。
 /// </summary>
-public sealed class MainViewModel : ReactiveObject
+public sealed class MainViewModel : ReactiveObject, IDisposable
 {
+    private static readonly char[] CommandSeparators = [',', '\n', '\r', ';'];
+    private static readonly JsonSerializerOptions s_jsonOptions = new()
+    {
+        WriteIndented = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
     // 默认应用路径：与 AutomationConfig 保持一致的本机安装位置。
     private const string DefaultAppPath =
         @"C:\Users\peng\AppData\Local\Programs\antigravity\Antigravity.exe";
@@ -53,6 +60,9 @@ public sealed class MainViewModel : ReactiveObject
     private readonly IElementExplorerService _elementExplorerService;
     private readonly IAppRelaunchService _appRelaunchService;
     private readonly IApprovalAuditService _approvalAuditService;
+    private readonly IKimiTerminalWatcherService _kimiWatcherService;
+    private readonly ITerminalFinderService _terminalFinderService;
+    private readonly INotificationService _notificationService;
 
     // 取消令牌源：供 StopCommand 取消正在执行的探索或自动化流程。
     private CancellationTokenSource _cancellationTokenSource = new();
@@ -101,7 +111,14 @@ public sealed class MainViewModel : ReactiveObject
     public bool IsRunning
     {
         get => _isRunning;
-        set => this.RaiseAndSetIfChanged(ref _isRunning, value);
+        set
+        {
+            this.RaiseAndSetIfChanged(ref _isRunning, value);
+            foreach (var status in TargetStatuses)
+            {
+                status.IsRunning = value;
+            }
+        }
     }
 
     private int _confirmationCount;
@@ -148,11 +165,58 @@ public sealed class MainViewModel : ReactiveObject
         set => this.RaiseAndSetIfChanged(ref _targetSummary, value);
     }
 
+    private bool _enableBackgroundScheduler = true;
+    /// <summary>
+    /// 是否开启侧边栏多任务后台调度。默认 true。
+    /// </summary>
+    public bool EnableBackgroundScheduler
+    {
+        get => _enableBackgroundScheduler;
+        set => this.RaiseAndSetIfChanged(ref _enableBackgroundScheduler, value);
+    }
+
+    private bool _enableKimiTerminalWatch = true;
+    /// <summary>
+    /// 是否开启 Kimi CLI 终端打断自动审批守护。默认 true。
+    /// 勾选后，点击“开始监控”总调度按钮将同步开启 Kimi CLI 终端的自动审批守护。
+    /// </summary>
+    public bool EnableKimiTerminalWatch
+    {
+        get => _enableKimiTerminalWatch;
+        set => this.RaiseAndSetIfChanged(ref _enableKimiTerminalWatch, value);
+    }
+
+    private bool _enableBlockedNotification = true;
+    /// <summary>
+    /// 是否在遇到高危命令阻塞时发送系统 Toast 通知提醒。默认 true。
+    /// </summary>
+    public bool EnableBlockedNotification
+    {
+        get => _enableBlockedNotification;
+        set => this.RaiseAndSetIfChanged(ref _enableBlockedNotification, value);
+    }
+
+    private string _blockedCommandsText = "git rm, git remove, rm , rmdir, del , erase , drop database, drop table, truncate table, format , mkfs, fdisk, dd if=";
+    /// <summary>
+    /// 敏感高危命令黑名单文本，逗号/换行分隔，绑定到界面高级设置。
+    /// </summary>
+    public string BlockedCommandsText
+    {
+        get => _blockedCommandsText;
+        set => this.RaiseAndSetIfChanged(ref _blockedCommandsText, value);
+    }
+
     /// <summary>
     /// 监控目标勾选列表（Antigravity / Antigravity IDE 等），绑定到高级设置的勾选区域。
     /// 启动监控与保存配置时据此构建 AutomationConfig.Targets。
     /// </summary>
     public ObservableCollection<MonitorTargetOption> TargetOptions { get; } = new();
+
+    /// <summary>
+    /// 各监控目标（Antigravity / Antigravity IDE）的独立状态展示项列表，绑定到控制面板状态卡片。
+    /// 分别展示每个目标的是否连接、是否监控、监控（确认）次数等独立信息。
+    /// </summary>
+    public ObservableCollection<TargetStatusItem> TargetStatuses { get; } = new();
 
     /// <summary>
     /// 探索发现的界面元素列表，绑定到探索结果 DataGrid。
@@ -206,12 +270,18 @@ public sealed class MainViewModel : ReactiveObject
     /// <param name="elementExplorerService">元素探索服务，枚举界面按钮供用户选择。</param>
     /// <param name="appRelaunchService">应用调试重启服务，负责"调试重启"按钮的进程机制。</param>
     /// <param name="approvalAuditService">审批审计服务，启动时回填审批历史。</param>
+    /// <param name="kimiWatcherService">Kimi 终端打断自动审批服务，用于审计订阅与总调度控制。</param>
+    /// <param name="terminalFinderService">终端探测服务，用于总调度开启时自动探测运行中的 Kimi 终端。</param>
+    /// <param name="notificationService">系统通知与 Toast 服务，用于高危命令阻塞时弹出系统级通知。</param>
     public MainViewModel(
         ILoggingService loggingService,
         IElectronAutomationService electronAutomationService,
         IElementExplorerService elementExplorerService,
         IAppRelaunchService appRelaunchService,
-        IApprovalAuditService approvalAuditService)
+        IApprovalAuditService approvalAuditService,
+        IKimiTerminalWatcherService kimiWatcherService,
+        ITerminalFinderService terminalFinderService,
+        INotificationService notificationService)
     {
         _loggingService = loggingService
             ?? throw new ArgumentNullException(nameof(loggingService));
@@ -223,6 +293,12 @@ public sealed class MainViewModel : ReactiveObject
             ?? throw new ArgumentNullException(nameof(appRelaunchService));
         _approvalAuditService = approvalAuditService
             ?? throw new ArgumentNullException(nameof(approvalAuditService));
+        _kimiWatcherService = kimiWatcherService
+            ?? throw new ArgumentNullException(nameof(kimiWatcherService));
+        _terminalFinderService = terminalFinderService
+            ?? throw new ArgumentNullException(nameof(terminalFinderService));
+        _notificationService = notificationService
+            ?? throw new ArgumentNullException(nameof(notificationService));
 
         // 命令可用性：未运行时才允许探索与执行；运行时才允许停止；保存配置始终可用。
         var canRunWhenIdle = this.WhenAnyValue(x => x.IsRunning).Select(running => !running);
@@ -244,8 +320,9 @@ public sealed class MainViewModel : ReactiveObject
         // 订阅自动化服务统计变化：同步确认次数/CDP端口/连接状态到界面绑定属性。
         _electronAutomationService.StatisticsChanged += OnAutomationStatisticsChanged;
 
-        // 订阅审批追溯事件：每次自动确认后实时追加到审批历史列表。
+        // 订阅审批追溯事件：每次自动确认后实时追加到审批历史列表（涵盖 Antigravity IDE 与 Kimi CLI）。
         _electronAutomationService.ApprovalRecorded += OnApprovalRecorded;
+        _kimiWatcherService.ApprovalRecorded += OnApprovalRecorded;
 
         // 启动时回填审批历史：读取审计文件最近若干条（时间升序），倒置为最新在前展示。
         // 构造函数在 UI 线程执行，无需 Dispatcher 封送。
@@ -321,7 +398,11 @@ public sealed class MainViewModel : ReactiveObject
     private async Task RunAutomationAsync()
     {
         IsRunning = true;
-        CurrentStatus = "正在连接 Antigravity CDP...";
+        foreach (var item in TargetStatuses)
+        {
+            item.ResetForNewRun();
+        }
+        CurrentStatus = "正在启动监控...";
         RecreateCancellationTokenSource();
 
         var config = BuildConfigFromUi();
@@ -330,11 +411,22 @@ public sealed class MainViewModel : ReactiveObject
             : config.YesAllowButtonText.Trim();
 
         _loggingService.LogInfo(
-            $"开始持续监控包含 '{targetText}' 的交互项，将自动按 Enter 确认...",
+            $"[Antigravity监控] 开始持续监控（包含 '{targetText}' 的交互项），将自动确认...",
             "执行自动化");
 
         try
         {
+            if (config.EnableKimiTerminalWatch)
+            {
+                var terminals = _terminalFinderService.FindTerminalProcesses(TargetCliType.KimiCode);
+                var kimiTerm = terminals.FirstOrDefault(t => t.DetectedCliType == TargetCliType.KimiCode)
+                               ?? (terminals.Count > 0 ? terminals[0] : null);
+                if (kimiTerm != null)
+                {
+                    _kimiWatcherService.StartWatching(kimiTerm);
+                }
+            }
+
             await _electronAutomationService
                 .RunAutomationAsync(config, _cancellationTokenSource.Token);
 
@@ -353,6 +445,21 @@ public sealed class MainViewModel : ReactiveObject
         }
         finally
         {
+            try
+            {
+                if (_kimiWatcherService.IsWatching)
+                {
+                    _kimiWatcherService.StopWatching();
+                }
+            }
+            catch
+            {
+                // 忽略停止异常
+            }
+            foreach (var item in TargetStatuses)
+            {
+                item.SetDisconnected();
+            }
             IsRunning = false;
         }
     }
@@ -392,9 +499,25 @@ public sealed class MainViewModel : ReactiveObject
             _loggingService.LogError("停止元素探索服务时发生错误", "停止操作", ex);
         }
 
+        try
+        {
+            if (_kimiWatcherService.IsWatching)
+            {
+                _kimiWatcherService.StopWatching();
+            }
+        }
+        catch (Exception ex)
+        {
+            _loggingService.LogError("停止 Kimi 终端监控服务时发生错误", "停止操作", ex);
+        }
+
+        foreach (var item in TargetStatuses)
+        {
+            item.SetDisconnected();
+        }
         IsRunning = false;
         CurrentStatus = "已停止";
-        _loggingService.LogInfo("停止操作完成，资源已释放", "停止操作");
+        _loggingService.LogInfo("[总调度] 所有监控已统一停止，资源已释放", "停止操作");
     }
 
     /// <summary>
@@ -539,7 +662,11 @@ public sealed class MainViewModel : ReactiveObject
                         ExePath = t.ExePath,
                         UserDataDirectoryName = t.UserDataDirectoryName,
                         Enabled = t.Enabled
-                    }).ToArray()
+                    }).ToArray(),
+                    EnableBackgroundScheduler = config.EnableBackgroundScheduler,
+                    EnableKimiTerminalWatch = config.EnableKimiTerminalWatch,
+                    EnableBlockedNotification = config.EnableBlockedNotification,
+                    BlockedCommands = config.BlockedCommands.ToArray()
                 },
                 // 保留原 Serilog 配置段，避免覆盖日志设置。
                 Serilog = new
@@ -574,13 +701,7 @@ public sealed class MainViewModel : ReactiveObject
                 }
             };
 
-            var jsonOptions = new JsonSerializerOptions
-            {
-                WriteIndented = true,
-                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-            };
-
-            var json = JsonSerializer.Serialize(configPayload, jsonOptions);
+            var json = JsonSerializer.Serialize(configPayload, s_jsonOptions);
             File.WriteAllText(ConfigFileName, json);
 
             _loggingService.LogInfo($"配置已保存到文件：{ConfigFileName}", "保存配置");
@@ -609,17 +730,52 @@ public sealed class MainViewModel : ReactiveObject
 
             var json = File.ReadAllText(ConfigFileName);
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("AutomationConfig", out var autoConfig))
+            if (doc.RootElement.TryGetProperty(nameof(AutomationConfig), out var autoConfig))
             {
-                if (autoConfig.TryGetProperty("AppExecutablePath", out var pathElem) &&
+                if (autoConfig.TryGetProperty(nameof(AutomationConfig.AppExecutablePath), out var pathElem) &&
                     pathElem.GetString() is { } path && !string.IsNullOrWhiteSpace(path))
                 {
                     _appExecutablePath = path;
                 }
-                if (autoConfig.TryGetProperty("YesAllowButtonText", out var textElem) &&
+                if (autoConfig.TryGetProperty(nameof(AutomationConfig.YesAllowButtonText), out var textElem) &&
                     textElem.GetString() is { } text && !string.IsNullOrWhiteSpace(text))
                 {
                     _yesAllowButtonText = text;
+                }
+
+                if (autoConfig.TryGetProperty(nameof(AutomationConfig.EnableBackgroundScheduler), out var schedElem) &&
+                    schedElem.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    _enableBackgroundScheduler = schedElem.GetBoolean();
+                }
+
+                if (autoConfig.TryGetProperty(nameof(AutomationConfig.EnableKimiTerminalWatch), out var kimiElem) &&
+                    kimiElem.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    _enableKimiTerminalWatch = kimiElem.GetBoolean();
+                }
+
+                if (autoConfig.TryGetProperty(nameof(AutomationConfig.EnableBlockedNotification), out var notifElem) &&
+                    notifElem.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    _enableBlockedNotification = notifElem.GetBoolean();
+                }
+
+                if (autoConfig.TryGetProperty(nameof(AutomationConfig.BlockedCommands), out var blockedElem) &&
+                    blockedElem.ValueKind == JsonValueKind.Array)
+                {
+                    var cmdList = new List<string>();
+                    foreach (var c in blockedElem.EnumerateArray())
+                    {
+                        if (c.GetString() is { } s && !string.IsNullOrWhiteSpace(s))
+                        {
+                            cmdList.Add(s.Trim());
+                        }
+                    }
+                    if (cmdList.Count > 0)
+                    {
+                        _blockedCommandsText = string.Join(", ", cmdList);
+                    }
                 }
 
                 // 解析监控目标列表。任一目标缺少名称或用户数据目录名时跳过该项；
@@ -667,13 +823,19 @@ public sealed class MainViewModel : ReactiveObject
     }
 
     /// <summary>
-    /// 用给定目标档案列表重建 TargetOptions 勾选集合，
+    /// 用给定目标档案列表重建 TargetOptions 勾选集合与 TargetStatuses 状态展示集合，
     /// 并为每个选项挂上共享的调试重启命令。
     /// </summary>
     /// <param name="profiles">监控目标档案列表。</param>
     private void PopulateTargetOptions(IEnumerable<AppTargetProfile> profiles)
     {
         TargetOptions.Clear();
+        foreach (var status in TargetStatuses)
+        {
+            status.Dispose();
+        }
+        TargetStatuses.Clear();
+
         foreach (var profile in profiles)
         {
             var option = new MonitorTargetOption(profile)
@@ -681,6 +843,12 @@ public sealed class MainViewModel : ReactiveObject
                 RestartCommand = RestartTargetCommand
             };
             TargetOptions.Add(option);
+
+            var statusItem = new TargetStatusItem(option, RestartTargetCommand)
+            {
+                IsRunning = IsRunning
+            };
+            TargetStatuses.Add(statusItem);
         }
     }
 
@@ -690,6 +858,13 @@ public sealed class MainViewModel : ReactiveObject
     /// <returns>填充界面当前值的 AutomationConfig 实例。</returns>
     private AutomationConfig BuildConfigFromUi()
     {
+        var blockedList = (BlockedCommandsText ?? "")
+            .Split(CommandSeparators, StringSplitOptions.RemoveEmptyEntries)
+            .Select(s => s.Trim())
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         return new AutomationConfig
         {
             AppExecutablePath = AppExecutablePath,
@@ -697,7 +872,11 @@ public sealed class MainViewModel : ReactiveObject
                 ? "Yes, allow this time"
                 : YesAllowButtonText.Trim(),
             // 监控目标：按界面勾选状态回写 Enabled，构建档案副本列表。
-            Targets = TargetOptions.Select(option => option.ToProfile()).ToList()
+            Targets = TargetOptions.Select(option => option.ToProfile()).ToList(),
+            EnableBackgroundScheduler = EnableBackgroundScheduler,
+            EnableKimiTerminalWatch = EnableKimiTerminalWatch,
+            EnableBlockedNotification = EnableBlockedNotification,
+            BlockedCommands = blockedList.Count > 0 ? blockedList : new AutomationConfig().BlockedCommands
         };
     }
 
@@ -756,10 +935,10 @@ public sealed class MainViewModel : ReactiveObject
 
     /// <summary>
     /// 自动化服务统计变化回调。通过 Dispatcher 将统计快照同步到 UI 线程的绑定属性，
-    /// 供控制面板的"确认次数"、"CDP 端口"、"连接状态"实时显示。
+    /// 供控制面板的"确认次数"、"CDP 端口"、"连接状态"以及各目标独立卡片实时显示。
     /// </summary>
     /// <param name="sender">事件发送者。</param>
-    /// <param name="statistics">统计快照，包含确认次数、CDP 端口、连接状态。</param>
+    /// <param name="statistics">统计快照，包含确认次数、CDP 端口、连接状态及逐目标独立明细。</param>
     private void OnAutomationStatisticsChanged(object? sender, AutomationStatistics statistics)
     {
         if (statistics is null)
@@ -773,6 +952,19 @@ public sealed class MainViewModel : ReactiveObject
             CdpPort = statistics.CdpPort;
             IsConnected = statistics.IsConnected;
             TargetSummary = statistics.TargetSummary ?? string.Empty;
+
+            if (statistics.TargetDetails != null)
+            {
+                foreach (var detail in statistics.TargetDetails)
+                {
+                    var item = TargetStatuses.FirstOrDefault(t =>
+                        string.Equals(t.TargetName, detail.TargetName, StringComparison.OrdinalIgnoreCase));
+                    if (item != null)
+                    {
+                        item.UpdateStatus(detail.IsConnected, detail.CdpPort, detail.ConfirmationCount);
+                    }
+                }
+            }
         });
     }
 
@@ -789,6 +981,15 @@ public sealed class MainViewModel : ReactiveObject
             return;
         }
 
+        // 当命中敏感高危拦截、流程阻塞等待用户人工检查时，触发系统 Toast 通知
+        if (record.IsBlocked && EnableBlockedNotification)
+        {
+            _notificationService.NotifyBlockedCommand(
+                record.TargetName,
+                record.BlockReason ?? string.Empty,
+                record.RequestContent);
+        }
+
         Application.Current?.Dispatcher.Invoke(() =>
         {
             ApprovalHistory.Insert(0, ApprovalHistoryItem.FromRecord(record));
@@ -799,5 +1000,14 @@ public sealed class MainViewModel : ReactiveObject
                 ApprovalHistory.RemoveAt(ApprovalHistory.Count - 1);
             }
         });
+    }
+
+    public void Dispose()
+    {
+        _cancellationTokenSource.Dispose();
+        foreach (var status in TargetStatuses)
+        {
+            status.Dispose();
+        }
     }
 }
