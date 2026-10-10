@@ -22,4 +22,11 @@ public interface ITerminalFinderService
     /// </summary>
     /// <param name="hwnd">目标窗口句柄。</param>
     void FlashWindow(IntPtr hwnd);
+
+    /// <summary>
+    /// 根据目标进程 ID（如 Windows Terminal 或 Shell），在进程树中穿透探测其关联的所有底层控制台进程 PID（如 kimi.exe、claude.exe、powershell.exe）。
+    /// </summary>
+    /// <param name="targetProcessId">根进程或目标窗口进程 ID。</param>
+    /// <returns>按执行优先级排序的候选控制台进程 PID 列表。</returns>
+    IReadOnlyList<int> FindConsoleProcessIds(int targetProcessId);
 }

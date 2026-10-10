@@ -32,25 +32,36 @@ public sealed record ApprovalHistoryItem(
     {
         var local = record.Timestamp.ToLocalTime();
         var timeText = local.Date == DateTime.Today
-            ? local.ToString("HH:mm:ss")
-            : local.ToString("MM-dd HH:mm");
+            ? local.ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture)
+            : local.ToString("MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
 
         var hasContent = !string.IsNullOrWhiteSpace(record.RequestContent);
         var preview = hasContent ? record.RequestContent : "（未能提取请求正文）";
 
-        // 异常备注：点击失败或 Enter 未送达时给出醒目标记，便于事后排查。
+        // 异常备注：仅在敏感拦截或真正确认失败时给出醒目标记，避免点击已确认时误报"Enter 未送达"
         var statusNote = record switch
         {
-            { EnterSent: false } => "Enter 未送达",
-            { Clicked: false } => "点击失败",
+            { IsBlocked: true } => $"🚫 安全拦截{(string.IsNullOrWhiteSpace(record.BlockReason) ? "" : $": {record.BlockReason}")}",
+            { Clicked: false, EnterSent: false } => "确认失败",
+            { Clicked: false, EnterSent: true } => "回车兜底",
             _ => string.Empty
+        };
+
+        var methodText = (record.Clicked, record.EnterSent) switch
+        {
+            (true, true) => "点击 + 回车确认",
+            (true, false) => "点击直接确认",
+            (false, true) => "回车兜底确认",
+            _ => "未完成确认"
         };
 
         var fullToolTip =
             $"时间：{local:yyyy-MM-dd HH:mm:ss}\n" +
             $"目标：{record.TargetName}\n" +
             $"命中：{record.MatchedText}\n" +
-            $"点击：{(record.Clicked ? "成功" : "失败")}，Enter：{(record.EnterSent ? "已送达" : "未送达")}\n" +
+            (record.IsBlocked
+                ? $"状态：⚠️ 已被敏感高危规则拦截，交由人工处理！(规则: {record.BlockReason})\n"
+                : $"状态：{methodText}\n") +
             $"请求正文：{(hasContent ? record.RequestContent : "（未能提取）")}";
 
         return new ApprovalHistoryItem(timeText, record.TargetName, preview, statusNote, fullToolTip);

@@ -13,6 +13,7 @@
     <!-- 目标框架：.NET 8，Windows 平台（WPF 需要 Windows TFM）。
          显式指定 Windows 10 SDK 10.0.17763 以满足 ReactiveUI.WPF 的最低平台要求。 -->
     <TargetFramework>net8.0-windows10.0.17763</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <!-- 启用可空引用类型，增强空安全 -->
     <Nullable>enable</Nullable>
     <!-- 启用隐式 using，减少样板 using 语句 -->
@@ -21,6 +22,14 @@
     <UseWPF>true</UseWPF>
     <!-- 使用最新 C# 语言版本 -->
     <LangVersion>latest</LangVersion>
+    <!-- 忽略跨平台 API 分析器警告（本项目为专用 Windows WPF 应用） -->
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+    <!-- 允许不安全代码以支持 CsWin32 原生指针互操作 -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- CsWin32 目标架构：x64 -->
+    <CsWin32PlatformTarget>x64</CsWin32PlatformTarget>
+    <!-- 输出编译器生成的 CsWin32 代码以供检查 -->
+    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
     <!-- 程序集信息 -->
     <AssemblyName>AntigravityAutomation</AssemblyName>
     <RootNamespace>AntigravityAutomation</RootNamespace>
@@ -47,6 +56,10 @@
   <ItemGroup>
     <!-- Playwright for .NET：用于 Electron 自动化（启动并控制 Antigravity IDE） -->
     <PackageReference Include="Microsoft.Playwright" Version="1.49.0" />
+    <PackageReference Include="Microsoft.Windows.CsWin32" Version="0.3.360">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
     <!-- ReactiveUI：响应式 UI 框架，用于 ViewModel 与视图绑定 -->
     <PackageReference Include="ReactiveUI" Version="20.1.1" />
     <!-- ReactiveUI.WPF：ReactiveUI 的 WPF 平台支持 -->
