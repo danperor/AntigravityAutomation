@@ -6,7 +6,22 @@
 // 通过 Dispatcher 将这些值同步到绑定属性，供状态栏与控制面板实时显示。
 // 采用 sealed record 不可变值类型语义，保证事件推送过程中状态快照不会被误改。
 
+using System.Collections.Generic;
+
 namespace AntigravityAutomation.Models;
+
+/// <summary>
+/// 单个监控目标的运行统计快照。
+/// </summary>
+/// <param name="TargetName">目标应用名称（如 "Antigravity"、"Antigravity IDE"）。</param>
+/// <param name="IsConnected">是否已通过 CDP 连接。</param>
+/// <param name="CdpPort">当前连接的 CDP 调试端口号（未连接时为 0）。</param>
+/// <param name="ConfirmationCount">本次运行该目标已确认交互项的次数。</param>
+public sealed record TargetStatistics(
+    string TargetName,
+    bool IsConnected,
+    int CdpPort,
+    int ConfirmationCount);
 
 /// <summary>
 /// 自动化运行统计快照。由 ElectronAutomationService 在确认次数变化、连接建立、
@@ -14,12 +29,14 @@ namespace AntigravityAutomation.Models;
 /// </summary>
 /// <param name="ConfirmationCount">本次运行全部监控目标累计确认 'Yes, allow this time' 的总次数。</param>
 /// <param name="CdpPort">首个已连接目标的 CDP 调试端口号；全部未连接时为 0。
-/// 多目标场景下各目标端口详见 <paramref name="TargetSummary"/>。</param>
+/// 多目标场景下各目标端口详见 <paramref name="TargetSummary"/> 与 <paramref name="TargetDetails"/>。</param>
 /// <param name="IsConnected">是否已有至少一个目标通过 CDP 连接。</param>
 /// <param name="TargetSummary">各监控目标的逐条状态摘要（如 "Antigravity:9226✓ · Antigravity IDE:等待中"）；
 /// 无目标或未运行时为 string.Empty。</param>
+/// <param name="TargetDetails">各监控目标的独立统计明细列表。</param>
 public sealed record AutomationStatistics(
     int ConfirmationCount,
     int CdpPort,
     bool IsConnected,
-    string TargetSummary = "");
+    string TargetSummary = "",
+    IReadOnlyList<TargetStatistics>? TargetDetails = null);
