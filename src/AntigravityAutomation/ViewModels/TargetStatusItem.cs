@@ -24,6 +24,8 @@ public sealed class TargetStatusItem : ReactiveObject, IDisposable
     private bool _isEnabled;
     private bool _isRunning;
     private bool _isConnected;
+    private bool _isProcessRunning;
+    private string _statusHint = string.Empty;
     private int _cdpPort;
     private int _confirmationCount;
 
@@ -89,8 +91,10 @@ public sealed class TargetStatusItem : ReactiveObject, IDisposable
         {
             this.RaiseAndSetIfChanged(ref _isEnabled, value);
             this.RaisePropertyChanged(nameof(IsMonitoring));
+            this.RaisePropertyChanged(nameof(IsRunningWithoutDebugPort));
             this.RaisePropertyChanged(nameof(MonitoringStatusText));
             this.RaisePropertyChanged(nameof(ConnectionStatusText));
+            this.RaisePropertyChanged(nameof(ConnectionStatusToolTip));
         }
     }
 
@@ -104,8 +108,10 @@ public sealed class TargetStatusItem : ReactiveObject, IDisposable
         {
             this.RaiseAndSetIfChanged(ref _isRunning, value);
             this.RaisePropertyChanged(nameof(IsMonitoring));
+            this.RaisePropertyChanged(nameof(IsRunningWithoutDebugPort));
             this.RaisePropertyChanged(nameof(MonitoringStatusText));
             this.RaisePropertyChanged(nameof(ConnectionStatusText));
+            this.RaisePropertyChanged(nameof(ConnectionStatusToolTip));
         }
     }
 
@@ -118,9 +124,44 @@ public sealed class TargetStatusItem : ReactiveObject, IDisposable
         set
         {
             this.RaiseAndSetIfChanged(ref _isConnected, value);
+            this.RaisePropertyChanged(nameof(IsRunningWithoutDebugPort));
             this.RaisePropertyChanged(nameof(ConnectionStatusText));
+            this.RaisePropertyChanged(nameof(ConnectionStatusToolTip));
         }
     }
+
+    /// <summary>
+    /// 目标应用进程当前是否已在运行（用于区分"未启动"与"已运行但未开启调试端口"）。
+    /// </summary>
+    public bool IsProcessRunning
+    {
+        get => _isProcessRunning;
+        set
+        {
+            this.RaiseAndSetIfChanged(ref _isProcessRunning, value);
+            this.RaisePropertyChanged(nameof(IsRunningWithoutDebugPort));
+            this.RaisePropertyChanged(nameof(ConnectionStatusText));
+            this.RaisePropertyChanged(nameof(ConnectionStatusToolTip));
+        }
+    }
+
+    /// <summary>
+    /// 后台探测返回的附加诊断说明。
+    /// </summary>
+    public string StatusHint
+    {
+        get => _statusHint;
+        set
+        {
+            this.RaiseAndSetIfChanged(ref _statusHint, value ?? string.Empty);
+            this.RaisePropertyChanged(nameof(ConnectionStatusToolTip));
+        }
+    }
+
+    /// <summary>
+    /// 是否处于"进程已运行但未开启 CDP 调试端口"的异常等待状态（界面以橙色提示并高亮调试重启按钮）。
+    /// </summary>
+    public bool IsRunningWithoutDebugPort => IsRunning && IsEnabled && !IsConnected && IsProcessRunning;
 
     /// <summary>
     /// 当前连接的 CDP 端口（未连接时为 0）。
@@ -132,6 +173,7 @@ public sealed class TargetStatusItem : ReactiveObject, IDisposable
         {
             this.RaiseAndSetIfChanged(ref _cdpPort, value);
             this.RaisePropertyChanged(nameof(ConnectionStatusText));
+            this.RaisePropertyChanged(nameof(ConnectionStatusToolTip));
         }
     }
 
@@ -175,18 +217,50 @@ public sealed class TargetStatusItem : ReactiveObject, IDisposable
             {
                 return CdpPort > 0 ? $"已连接 (端口 {CdpPort})" : "已连接";
             }
-            return "未连接 (等待接入)";
+            if (IsProcessRunning)
+            {
+                return "已运行 · 未开调试端口";
+            }
+            return "未启动 (等待启动)";
+        }
+    }
+
+    /// <summary>
+    /// 连接状态悬停详细诊断说明。
+    /// </summary>
+    public string ConnectionStatusToolTip
+    {
+        get
+        {
+            if (IsRunningWithoutDebugPort)
+            {
+                var port = Option.Profile.DebugPort is > 0 and <= 65535
+                    ? Option.Profile.DebugPort
+                    : AppTargetProfile.GetDefaultDebugPort(TargetName);
+                var detail = string.IsNullOrWhiteSpace(StatusHint) ? string.Empty : $"\n诊断：{StatusHint}";
+                return $"检测到 {TargetName} 进程正在运行，但未开启 CDP 远程调试端口。{detail}\n" +
+                       $"请点击右上角「调试重启」按钮，或使用 --remote-debugging-port={port} 参数启动。";
+            }
+
+            return string.IsNullOrWhiteSpace(StatusHint) ? ConnectionStatusText : $"{ConnectionStatusText}\n{StatusHint}";
         }
     }
 
     /// <summary>
     /// 更新该目标的连接与统计快照。
     /// </summary>
-    public void UpdateStatus(bool isConnected, int cdpPort, int confirmationCount)
+    public void UpdateStatus(
+        bool isConnected,
+        int cdpPort,
+        int confirmationCount,
+        bool isProcessRunning = false,
+        string? statusHint = null)
     {
         IsConnected = isConnected;
         CdpPort = cdpPort;
         ConfirmationCount = confirmationCount;
+        IsProcessRunning = isProcessRunning;
+        StatusHint = statusHint ?? string.Empty;
     }
 
     /// <summary>
@@ -196,6 +270,8 @@ public sealed class TargetStatusItem : ReactiveObject, IDisposable
     {
         ConfirmationCount = 0;
         IsConnected = false;
+        IsProcessRunning = false;
+        StatusHint = string.Empty;
         CdpPort = 0;
     }
 
@@ -205,6 +281,8 @@ public sealed class TargetStatusItem : ReactiveObject, IDisposable
     public void SetDisconnected()
     {
         IsConnected = false;
+        IsProcessRunning = false;
+        StatusHint = string.Empty;
         CdpPort = 0;
     }
 

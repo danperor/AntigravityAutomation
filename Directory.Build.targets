@@ -1,0 +1,55 @@
+<Project>
+  <!--
+    Directory.Build.targets:
+    解决 WPF 临时编译管道（MarkupCompilePass1 / _wpftmp）在 VS 发布阶段丢失 CsWin32 元数据路径的问题。
+    由于 _wpftmp.csproj 由 WPF 引擎动态生成且不继承主 csproj 内的目标，
+    但会自动导入根目录下的 Directory.Build.targets。
+  -->
+
+  <PropertyGroup>
+    <_NugetRoot Condition="'$(NuGetPackageRoot)' != ''">$(NuGetPackageRoot)</_NugetRoot>
+    <_NugetRoot Condition="'$(_NugetRoot)' == ''">$(UserProfile)\.nuget\packages\</_NugetRoot>
+    <CsWin32MetadataWinmd Condition="'$(CsWin32MetadataWinmd)' == ''">$(_NugetRoot)microsoft.windows.sdk.win32metadata\71.0.30-preview\Windows.Win32.winmd|$(_NugetRoot)microsoft.windows.wdk.win32metadata\0.13.25-experimental\Windows.Wdk.winmd</CsWin32MetadataWinmd>
+    <CsWin32DocFile Condition="'$(CsWin32DocFile)' == ''">$(_NugetRoot)microsoft.windows.sdk.win32docs\0.1.42-alpha\apidocs.msgpack</CsWin32DocFile>
+    <CsWin32InputMetadataPaths Condition="'$(CsWin32InputMetadataPaths)' == ''">$(CsWin32MetadataWinmd)</CsWin32InputMetadataPaths>
+    <CsWin32InputDocPaths Condition="'$(CsWin32InputDocPaths)' == ''">$(CsWin32DocFile)</CsWin32InputDocPaths>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <CompilerVisibleProperty Include="CsWin32InputMetadataPaths" />
+    <CompilerVisibleProperty Include="CsWin32InputDocPaths" />
+  </ItemGroup>
+
+  <!-- 阶段一：在标准目标生成前补齐 Item 与 Property -->
+  <Target Name="EnsureCsWin32PropertiesForWpfTmp"
+          BeforeTargets="AssembleCsWin32InputPaths;GenerateMSBuildEditorConfigFileCore">
+    <PropertyGroup>
+      <CsWin32InputMetadataPaths Condition="'$(CsWin32InputMetadataPaths)' == ''">$(CsWin32MetadataWinmd)</CsWin32InputMetadataPaths>
+      <CsWin32InputDocPaths Condition="'$(CsWin32InputDocPaths)' == ''">$(CsWin32DocFile)</CsWin32InputDocPaths>
+    </PropertyGroup>
+  </Target>
+
+  <!-- 阶段二：终极兜底保障——在 CoreCompile 之前，检查即将传递给 csc.exe 的 .editorconfig 文件。
+       如果 WPF _wpftmp 遗漏了 CsWin32InputMetadataPaths，直接向 editorconfig 写入该属性，
+       杜绝 CsWin32 报错 Method not found 及后续 CS0234。 -->
+  <Target Name="InjectCsWin32MetadataIntoEditorConfig"
+          BeforeTargets="CoreCompile"
+          AfterTargets="GenerateMSBuildEditorConfigFileCore">
+    <PropertyGroup>
+      <_EditorConfigFile Condition="'$(_EditorConfigFile)' == '' and Exists('$(GeneratedMSBuildEditorConfigFile)')">$(GeneratedMSBuildEditorConfigFile)</_EditorConfigFile>
+      <_EditorConfigFile Condition="'$(_EditorConfigFile)' == '' and Exists('$(IntermediateOutputPath)$(MSBuildProjectName).GeneratedMSBuildEditorConfig.editorconfig')">$(IntermediateOutputPath)$(MSBuildProjectName).GeneratedMSBuildEditorConfig.editorconfig</_EditorConfigFile>
+      <_NeedsInjection Condition="'$(_EditorConfigFile)' != '' and Exists('$(_EditorConfigFile)') and !$([System.IO.File]::ReadAllText('$(_EditorConfigFile)').Contains('build_property.CsWin32InputMetadataPaths'))">true</_NeedsInjection>
+    </PropertyGroup>
+
+    <ItemGroup Condition="'$(_NeedsInjection)' == 'true'">
+      <_CsWin32ConfigLines Include="build_property.CsWin32InputMetadataPaths = $(CsWin32MetadataWinmd)" />
+      <_CsWin32ConfigLines Include="build_property.CsWin32InputDocPaths = $(CsWin32DocFile)" />
+      <_CsWin32ConfigLines Include="build_property.CsWin32PlatformTarget = x64" />
+    </ItemGroup>
+
+    <WriteLinesToFile Condition="'$(_NeedsInjection)' == 'true'"
+                      File="$(_EditorConfigFile)"
+                      Lines="@(_CsWin32ConfigLines)"
+                      Overwrite="false" />
+  </Target>
+</Project>

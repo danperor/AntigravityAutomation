@@ -24,7 +24,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using AntigravityAutomation.Models;
@@ -36,9 +35,6 @@ namespace AntigravityAutomation.Services;
 /// </summary>
 public sealed class AppRelaunchService : IAppRelaunchService
 {
-    // DevToolsActivePort 文件名（位于各目标用户数据目录下，由 Chromium 写入）。
-    private const string DevToolsPortFileName = "DevToolsActivePort";
-
     // 优雅关闭等待：CloseMainWindow 后等待全部进程退出的最长时长。
     private static readonly TimeSpan GracefulExitTimeout = TimeSpan.FromSeconds(15);
 
@@ -50,9 +46,6 @@ public sealed class AppRelaunchService : IAppRelaunchService
 
     // 端口存活探测的轮询间隔。
     private static readonly TimeSpan PortProbeInterval = TimeSpan.FromMilliseconds(500);
-
-    // 单次 HTTP 探测超时（/json/version）。
-    private static readonly TimeSpan HttpProbeTimeout = TimeSpan.FromSeconds(2);
 
     // 日志服务，用于全程记录人类可读的重启流程日志。
     private readonly ILoggingService _loggingService;
@@ -75,71 +68,19 @@ public sealed class AppRelaunchService : IAppRelaunchService
             throw new ArgumentNullException(nameof(profile));
         }
 
-        var result = new List<Process>();
-        var processName = Path.GetFileNameWithoutExtension(profile.ExePath);
-        if (string.IsNullOrWhiteSpace(processName))
-        {
-            return Array.Empty<Process>();
-        }
-
-        // 按进程名粗筛，再按主模块完整路径精确匹配（防止误伤同名程序）。
-        foreach (var process in Process.GetProcessesByName(processName))
-        {
-            try
-            {
-                var modulePath = process.MainModule?.FileName;
-                if (string.Equals(modulePath, profile.ExePath, StringComparison.OrdinalIgnoreCase))
-                {
-                    result.Add(process);
-                }
-                else
-                {
-                    process.Dispose();
-                }
-            }
-            catch
-            {
-                // MainModule 访问被拒或进程已退出：跳过并释放句柄。
-                try
-                {
-                    process.Dispose();
-                }
-                catch
-                {
-                    // 忽略。
-                }
-            }
-        }
-
-        return result.ToArray();
+        return CdpDiscoveryHelper.FindMatchingProcesses(profile);
     }
 
     /// <inheritdoc />
     public async Task<int?> GetLiveDebugPortAsync(AppTargetProfile profile, CancellationToken cancellationToken)
     {
-        var portFilePath = GetPortFilePath(profile);
-        if (!File.Exists(portFilePath))
+        if (profile is null)
         {
             return null;
         }
 
-        int port;
-        try
-        {
-            using var reader = new StreamReader(portFilePath);
-            var firstLine = await reader.ReadLineAsync(cancellationToken);
-            if (!int.TryParse(firstLine?.Trim(), out port) || port <= 0 || port > 65535)
-            {
-                return null;
-            }
-        }
-        catch
-        {
-            return null;
-        }
-
-        // HTTP 探测验证端口真实存活（端口文件可能是上次运行残留的陈旧文件）。
-        return await ProbeCdpAliveAsync(port, cancellationToken) ? port : null;
+        var discovery = await CdpDiscoveryHelper.DiscoverAsync(profile, cancellationToken);
+        return discovery.Port;
     }
 
     /// <inheritdoc />
@@ -204,7 +145,10 @@ public sealed class AppRelaunchService : IAppRelaunchService
     }
 
     /// <inheritdoc />
-    public async Task<int?> LaunchWithDebugPortAsync(AppTargetProfile profile, CancellationToken cancellationToken)
+    public async Task<int?> LaunchWithDebugPortAsync(
+        AppTargetProfile profile,
+        CancellationToken cancellationToken,
+        string? extraArguments = null)
     {
         ArgumentNullException.ThrowIfNull(profile);
         if (!File.Exists(profile.ExePath))
@@ -213,32 +157,60 @@ public sealed class AppRelaunchService : IAppRelaunchService
         }
 
         var step = "调试重启";
-        var portFilePath = GetPortFilePath(profile);
+        var portFilePath = CdpDiscoveryHelper.GetPortFilePath(profile);
 
         // 删除可能残留的旧端口文件，确保后续等待读到的是本次启动写入的新值。
         try
         {
-            if (File.Exists(portFilePath))
+            if (!string.IsNullOrWhiteSpace(portFilePath) && File.Exists(portFilePath))
             {
                 File.Delete(portFilePath);
             }
         }
         catch
         {
-            // 删除失败不影响流程：端口存活以 HTTP 探测为准。
+            // 删除失败不影响流程：端口存活以 HTTP 探测与进程归属为准。
         }
+
+        var desiredPort = profile.DebugPort is > 0 and <= 65535
+            ? profile.DebugPort
+            : AppTargetProfile.GetDefaultDebugPort(profile.Name);
+
+        var actualPort = desiredPort;
+        if (!CdpDiscoveryHelper.IsLoopbackPortAvailable(actualPort))
+        {
+            actualPort = CdpDiscoveryHelper.AllocateFreeLoopbackPort();
+            _loggingService.LogWarning(
+                $"目标配置端口 {desiredPort} 已被其他进程占用，已自动改用空闲端口 {actualPort} 启动 {profile.Name}",
+                step);
+        }
+
+        var launchArgs = string.IsNullOrWhiteSpace(extraArguments)
+            ? $"--remote-debugging-port={actualPort}"
+            : $"{extraArguments.Trim()} --remote-debugging-port={actualPort}";
 
         var startInfo = new ProcessStartInfo
         {
             FileName = profile.ExePath,
-            Arguments = $"--remote-debugging-port={profile.DebugPort}",
+            Arguments = launchArgs,
             UseShellExecute = true,
             WorkingDirectory = Path.GetDirectoryName(profile.ExePath) ?? string.Empty
         };
 
         _loggingService.LogInfo(
-            $"正在以调试模式启动 {profile.Name}（--remote-debugging-port={profile.DebugPort}）",
+            $"正在以调试模式启动 {profile.Name}（启动参数：{launchArgs}）",
             step);
+
+        // 同步检查并补齐桌面/开始菜单/任务栏快捷方式的 --remote-debugging-port 参数（保留原有参数），
+        // 避免下次直接双击快捷方式启动或应用自动更新后再次缺失调试端口。
+        var updatedShortcuts = CdpDiscoveryHelper.EnsureShortcutsHaveDebugPort(profile, desiredPort);
+        if (updatedShortcuts.Count > 0)
+        {
+            _loggingService.LogInfo(
+                $"已自动为 {updatedShortcuts.Count} 个快捷方式补齐 --remote-debugging-port={desiredPort}（下次直接双击快捷方式即可自动开启调试端口）：" +
+                string.Join(" | ", updatedShortcuts),
+                step);
+        }
 
         Process? started;
         try
@@ -251,25 +223,31 @@ public sealed class AppRelaunchService : IAppRelaunchService
         }
         started?.Dispose();
 
-        // 轮询等待调试端口文件出现且端口存活。
+        // 轮询等待调试端口就绪（同时兼容 DevToolsActivePort 与进程回环 TCP 自动发现）。
         var deadline = DateTime.UtcNow + DebugPortReadyTimeout;
+        CdpDiscoveryResult? lastDiscovery = null;
         while (DateTime.UtcNow < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var livePort = await GetLiveDebugPortAsync(profile, cancellationToken);
-            if (livePort is not null)
+            lastDiscovery = await CdpDiscoveryHelper.DiscoverAsync(profile, cancellationToken);
+            if (lastDiscovery.Port is int livePort)
             {
-                _loggingService.LogInfo($"{profile.Name} 调试端口已就绪：{livePort}", step);
+                _loggingService.LogInfo(
+                    $"{profile.Name} 调试端口已就绪：{livePort}（来源：{lastDiscovery.DiscoverySource}）",
+                    step);
                 return livePort;
             }
 
             await Task.Delay(PortProbeInterval, cancellationToken);
         }
 
+        var diagSuffix = lastDiscovery is not null
+            ? $"当前诊断：{lastDiscovery.DiagnosticMessage}。"
+            : string.Empty;
         _loggingService.LogWarning(
-            $"{profile.Name} 已启动，但调试端口在 {(int)DebugPortReadyTimeout.TotalSeconds} 秒内未就绪。" +
-            "监控循环仍会每 5 秒自动重试，应用稍后就绪也可自动接入。",
+            $"{profile.Name} 已启动，但调试端口在 {(int)DebugPortReadyTimeout.TotalSeconds} 秒内未就绪。{diagSuffix}" +
+            "若该应用残留了托盘后台实例导致单实例复用，请彻底退出后重试；监控循环仍会每 5 秒自动重试。",
             step);
         return null;
     }
@@ -317,44 +295,5 @@ public sealed class AppRelaunchService : IAppRelaunchService
         }
 
         return false;
-    }
-
-    /// <summary>
-    /// HTTP 探测指定端口的 CDP /json/version 端点是否可达。
-    /// </summary>
-    /// <param name="port">CDP 端口号。</param>
-    /// <param name="cancellationToken">取消令牌。</param>
-    /// <returns>true 表示端口存活。</returns>
-    private static async Task<bool> ProbeCdpAliveAsync(int port, CancellationToken cancellationToken)
-    {
-        try
-        {
-            using var client = new HttpClient { Timeout = HttpProbeTimeout };
-            using var response = await client.GetAsync(
-                $"http://127.0.0.1:{port}/json/version",
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
-            return response.IsSuccessStatusCode;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // 连接被拒、超时等均视为端口未就绪。
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// 获取目标应用用户数据目录下 DevToolsActivePort 文件的完整路径。
-    /// </summary>
-    /// <param name="profile">监控目标档案。</param>
-    /// <returns>端口文件完整路径。</returns>
-    private static string GetPortFilePath(AppTargetProfile profile)
-    {
-        var appDataPath = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        return Path.Combine(appDataPath, profile.UserDataDirectoryName, DevToolsPortFileName);
     }
 }

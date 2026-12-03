@@ -61,7 +61,6 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
     private readonly IAppRelaunchService _appRelaunchService;
     private readonly IApprovalAuditService _approvalAuditService;
     private readonly IKimiTerminalWatcherService _kimiWatcherService;
-    private readonly ITerminalFinderService _terminalFinderService;
     private readonly INotificationService _notificationService;
 
     // 取消令牌源：供 StopCommand 取消正在执行的探索或自动化流程。
@@ -82,9 +81,9 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
         set => this.RaiseAndSetIfChanged(ref _appExecutablePath, value);
     }
 
-    private string _yesAllowButtonText = "Yes, allow this time";
+    private string _yesAllowButtonText = AutomationConfig.DefaultYesAllowButtonText;
     /// <summary>
-    /// 目标交互行文本（不区分大小写）。当界面出现包含此文本时自动发送 Enter 确认。
+    /// 目标交互行文本（不区分大小写，可用分号 ; 或换行分隔多个短语）。
     /// </summary>
     public string YesAllowButtonText
     {
@@ -175,16 +174,54 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
         set => this.RaiseAndSetIfChanged(ref _enableBackgroundScheduler, value);
     }
 
-    private bool _enableKimiTerminalWatch = true;
+    private bool _suspendSwitchWhileTyping = true;
     /// <summary>
-    /// 是否开启 Kimi CLI 终端打断自动审批守护。默认 true。
-    /// 勾选后，点击“开始监控”总调度按钮将同步开启 Kimi CLI 终端的自动审批守护。
+    /// 全局输入避让总开关：开启后，用户在任意窗口打字/操作/输入法组词期间暂停自动批准与后台切换，
+    /// 等待键鼠连续空闲达 <see cref="UserInputIdleSeconds"/> 秒后再执行，防止抢占焦点。
     /// </summary>
-    public bool EnableKimiTerminalWatch
+    public bool SuspendSwitchWhileTyping
     {
-        get => _enableKimiTerminalWatch;
-        set => this.RaiseAndSetIfChanged(ref _enableKimiTerminalWatch, value);
+        get => _suspendSwitchWhileTyping;
+        set
+        {
+            this.RaiseAndSetIfChanged(ref _suspendSwitchWhileTyping, value);
+            if (_activeAutomationConfig is not null)
+            {
+                _activeAutomationConfig.SuspendSwitchWhileTyping = value;
+            }
+        }
     }
+
+    private double _userInputIdleSeconds = 5;
+    private string _userInputIdleSecondsText = "5";
+
+    /// <summary>
+    /// 全局输入避让的空闲阈值文本（秒，允许 0.5～300，默认 5），绑定到界面高级设置输入框。
+    /// </summary>
+    public string UserInputIdleSecondsText
+    {
+        get => _userInputIdleSecondsText;
+        set
+        {
+            this.RaiseAndSetIfChanged(ref _userInputIdleSecondsText, value);
+            if (double.TryParse(
+                    value?.Trim(),
+                    System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var parsed) &&
+                parsed is >= 0.5 and <= 300)
+            {
+                _userInputIdleSeconds = parsed;
+                if (_activeAutomationConfig is not null)
+                {
+                    _activeAutomationConfig.UserInputIdleSeconds = parsed;
+                }
+            }
+        }
+    }
+
+    // 当前运行中的自动化配置引用，用于高级设置中避让开关/秒数实时热更新。
+    private AutomationConfig? _activeAutomationConfig;
 
     private bool _enableBlockedNotification = true;
     /// <summary>
@@ -270,8 +307,7 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
     /// <param name="elementExplorerService">元素探索服务，枚举界面按钮供用户选择。</param>
     /// <param name="appRelaunchService">应用调试重启服务，负责"调试重启"按钮的进程机制。</param>
     /// <param name="approvalAuditService">审批审计服务，启动时回填审批历史。</param>
-    /// <param name="kimiWatcherService">Kimi 终端打断自动审批服务，用于审计订阅与总调度控制。</param>
-    /// <param name="terminalFinderService">终端探测服务，用于总调度开启时自动探测运行中的 Kimi 终端。</param>
+    /// <param name="kimiWatcherService">Kimi 终端打断自动审批服务，仅用于审计历史订阅展示（主界面不控制其启停）。</param>
     /// <param name="notificationService">系统通知与 Toast 服务，用于高危命令阻塞时弹出系统级通知。</param>
     public MainViewModel(
         ILoggingService loggingService,
@@ -280,7 +316,6 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
         IAppRelaunchService appRelaunchService,
         IApprovalAuditService approvalAuditService,
         IKimiTerminalWatcherService kimiWatcherService,
-        ITerminalFinderService terminalFinderService,
         INotificationService notificationService)
     {
         _loggingService = loggingService
@@ -295,8 +330,6 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
             ?? throw new ArgumentNullException(nameof(approvalAuditService));
         _kimiWatcherService = kimiWatcherService
             ?? throw new ArgumentNullException(nameof(kimiWatcherService));
-        _terminalFinderService = terminalFinderService
-            ?? throw new ArgumentNullException(nameof(terminalFinderService));
         _notificationService = notificationService
             ?? throw new ArgumentNullException(nameof(notificationService));
 
@@ -406,8 +439,9 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
         RecreateCancellationTokenSource();
 
         var config = BuildConfigFromUi();
+        _activeAutomationConfig = config;
         var targetText = string.IsNullOrWhiteSpace(config.YesAllowButtonText)
-            ? "Yes, allow this time"
+            ? AutomationConfig.DefaultYesAllowButtonText
             : config.YesAllowButtonText.Trim();
 
         _loggingService.LogInfo(
@@ -416,17 +450,6 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
 
         try
         {
-            if (config.EnableKimiTerminalWatch)
-            {
-                var terminals = _terminalFinderService.FindTerminalProcesses(TargetCliType.KimiCode);
-                var kimiTerm = terminals.FirstOrDefault(t => t.DetectedCliType == TargetCliType.KimiCode)
-                               ?? (terminals.Count > 0 ? terminals[0] : null);
-                if (kimiTerm != null)
-                {
-                    _kimiWatcherService.StartWatching(kimiTerm);
-                }
-            }
-
             await _electronAutomationService
                 .RunAutomationAsync(config, _cancellationTokenSource.Token);
 
@@ -445,17 +468,7 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
         }
         finally
         {
-            try
-            {
-                if (_kimiWatcherService.IsWatching)
-                {
-                    _kimiWatcherService.StopWatching();
-                }
-            }
-            catch
-            {
-                // 忽略停止异常
-            }
+            _activeAutomationConfig = null;
             foreach (var item in TargetStatuses)
             {
                 item.SetDisconnected();
@@ -465,7 +478,7 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
     }
 
     /// <summary>
-    /// 停止当前正在执行的探索或自动化流程。
+    /// 停止当前正在执行的探索或自动化流程（仅针对 Antigravity 与 Antigravity IDE，不干涉 Kimi / Claude / CodeBuddy）。
     /// </summary>
     private async Task StopAsync()
     {
@@ -499,25 +512,13 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
             _loggingService.LogError("停止元素探索服务时发生错误", "停止操作", ex);
         }
 
-        try
-        {
-            if (_kimiWatcherService.IsWatching)
-            {
-                _kimiWatcherService.StopWatching();
-            }
-        }
-        catch (Exception ex)
-        {
-            _loggingService.LogError("停止 Kimi 终端监控服务时发生错误", "停止操作", ex);
-        }
-
         foreach (var item in TargetStatuses)
         {
             item.SetDisconnected();
         }
         IsRunning = false;
         CurrentStatus = "已停止";
-        _loggingService.LogInfo("[总调度] 所有监控已统一停止，资源已释放", "停止操作");
+        _loggingService.LogInfo("[Antigravity监控] Antigravity 与 Antigravity IDE 监控已停止，资源已释放", "停止操作");
     }
 
     /// <summary>
@@ -537,34 +538,57 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
 
         const string step = "调试重启";
         var profile = option.Profile;
+        System.Diagnostics.Process[]? processes = null;
 
         try
         {
             _loggingService.LogInfo($"开始处理 {profile.Name} 的调试模式重启请求", step);
             CurrentStatus = $"[{profile.Name}] 正在检测运行状态...";
 
-            var processes = _appRelaunchService.FindRunningProcesses(profile);
+            processes = _appRelaunchService.FindRunningProcesses(profile);
             var livePort = await _appRelaunchService.GetLiveDebugPortAsync(profile, CancellationToken.None);
 
-            // 情形 1：已在调试模式运行，无需任何操作。
+            // 情形 1：已在调试模式运行，无需重启（同时顺带检查快捷方式是否缺失调试参数并自动补齐）。
             if (processes.Length > 0 && livePort is not null)
             {
+                var desiredPort = profile.DebugPort is > 0 and <= 65535
+                    ? profile.DebugPort
+                    : AppTargetProfile.GetDefaultDebugPort(profile.Name);
+                var fixedShortcuts = CdpDiscoveryHelper.EnsureShortcutsHaveDebugPort(profile, desiredPort);
+                var shortcutNote = fixedShortcuts.Count > 0
+                    ? $"\n\n已顺带为 {fixedShortcuts.Count} 个快捷方式补齐 --remote-debugging-port={desiredPort}，下次直接双击启动即可自动开启调试。"
+                    : string.Empty;
+                if (fixedShortcuts.Count > 0)
+                {
+                    _loggingService.LogInfo(
+                        $"已为 {fixedShortcuts.Count} 个快捷方式补齐 --remote-debugging-port={desiredPort}：" +
+                        string.Join(" | ", fixedShortcuts),
+                        step);
+                }
+
                 _loggingService.LogInfo($"{profile.Name} 已在调试模式运行（端口 {livePort}），无需重启", step);
                 CurrentStatus = $"[{profile.Name}] 已在调试模式（端口 {livePort}）";
                 MessageBox.Show(
-                    $"{profile.Name} 已在调试模式运行（端口 {livePort}），无需重启。",
+                    $"{profile.Name} 已在调试模式运行（端口 {livePort}），无需重启。{shortcutNote}",
                     "调试重启",
                     MessageBoxButton.OK,
                     MessageBoxImage.Information);
                 return;
             }
 
+            var preservedArgs = string.Empty;
+
             // 情形 2：运行中但未开调试端口。VS Code 系应用为单实例架构，
             // 直接带参启动只会复用现有进程，必须先退出再重启。
             if (processes.Length > 0)
             {
+                preservedArgs = CdpDiscoveryHelper.ExtractPreservedUserArgs(processes);
+                var preservedHint = string.IsNullOrWhiteSpace(preservedArgs)
+                    ? string.Empty
+                    : $"\n（将保留原有启动参数：{preservedArgs}）";
+
                 var confirm = MessageBox.Show(
-                    $"将关闭并重启 {profile.Name}，以 --remote-debugging-port={profile.DebugPort} 开启调试端口。\n\n" +
+                    $"将关闭并重启 {profile.Name}，以 --remote-debugging-port={profile.DebugPort} 开启调试端口，并同步补齐桌面/开始菜单快捷方式的调试参数。{preservedHint}\n\n" +
                     "未保存的更改可能丢失，是否继续？",
                     "以调试模式重启",
                     MessageBoxButton.YesNo,
@@ -583,7 +607,7 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
                 if (!closed)
                 {
                     var force = MessageBox.Show(
-                        $"{profile.Name} 未能在 15 秒内正常退出（可能存在未保存内容）。\n\n是否强制结束进程？",
+                        $"{profile.Name} 未能在 15 秒内正常退出（可能存在未保存内容或已最小化至系统托盘）。\n\n是否强制结束进程？",
                         "以调试模式重启",
                         MessageBoxButton.YesNo,
                         MessageBoxImage.Warning);
@@ -617,7 +641,10 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
             }
 
             CurrentStatus = $"[{profile.Name}] 正在以调试模式启动...";
-            var port = await _appRelaunchService.LaunchWithDebugPortAsync(profile, CancellationToken.None);
+            var port = await _appRelaunchService.LaunchWithDebugPortAsync(
+                profile,
+                CancellationToken.None,
+                preservedArgs);
 
             if (port is not null)
             {
@@ -639,6 +666,16 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
             _loggingService.LogError($"{profile.Name} 调试模式重启失败", step, ex);
             CurrentStatus = "重启失败";
         }
+        finally
+        {
+            if (processes is not null)
+            {
+                foreach (var p in processes)
+                {
+                    try { p.Dispose(); } catch { }
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -655,16 +692,18 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
                 {
                     AppExecutablePath = config.AppExecutablePath,
                     YesAllowButtonText = config.YesAllowButtonText,
-                    // 监控目标列表：逐项序列化显示名、路径、用户数据目录名与启用开关。
+                    // 监控目标列表：逐项序列化显示名、路径、用户数据目录名、启用开关与调试端口。
                     Targets = config.Targets.Select(t => new
                     {
                         Name = t.Name,
                         ExePath = t.ExePath,
                         UserDataDirectoryName = t.UserDataDirectoryName,
-                        Enabled = t.Enabled
+                        Enabled = t.Enabled,
+                        DebugPort = t.DebugPort
                     }).ToArray(),
                     EnableBackgroundScheduler = config.EnableBackgroundScheduler,
-                    EnableKimiTerminalWatch = config.EnableKimiTerminalWatch,
+                    SuspendSwitchWhileTyping = config.SuspendSwitchWhileTyping,
+                    UserInputIdleSeconds = config.UserInputIdleSeconds,
                     EnableBlockedNotification = config.EnableBlockedNotification,
                     BlockedCommands = config.BlockedCommands.ToArray()
                 },
@@ -749,10 +788,17 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
                     _enableBackgroundScheduler = schedElem.GetBoolean();
                 }
 
-                if (autoConfig.TryGetProperty(nameof(AutomationConfig.EnableKimiTerminalWatch), out var kimiElem) &&
-                    kimiElem.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                if (autoConfig.TryGetProperty(nameof(AutomationConfig.SuspendSwitchWhileTyping), out var suspendElem) &&
+                    suspendElem.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 {
-                    _enableKimiTerminalWatch = kimiElem.GetBoolean();
+                    _suspendSwitchWhileTyping = suspendElem.GetBoolean();
+                }
+
+                if (autoConfig.TryGetProperty(nameof(AutomationConfig.UserInputIdleSeconds), out var idleElem) &&
+                    idleElem.TryGetDouble(out var idleSec) && idleSec is >= 0.5 and <= 300)
+                {
+                    _userInputIdleSeconds = idleSec;
+                    _userInputIdleSecondsText = idleSec.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
                 }
 
                 if (autoConfig.TryGetProperty(nameof(AutomationConfig.EnableBlockedNotification), out var notifElem) &&
@@ -797,6 +843,12 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
                             continue;
                         }
 
+                        var debugPort = targetElem.TryGetProperty("DebugPort", out var portElem) &&
+                                        portElem.TryGetInt32(out var parsedPort) &&
+                                        parsedPort is > 0 and <= 65535
+                            ? parsedPort
+                            : AppTargetProfile.GetDefaultDebugPort(name);
+
                         profiles.Add(new AppTargetProfile
                         {
                             Name = name,
@@ -805,7 +857,8 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
                                 ? exeElem.GetString() ?? string.Empty
                                 : string.Empty,
                             Enabled = !targetElem.TryGetProperty("Enabled", out var enabledElem)
-                                || enabledElem.GetBoolean()
+                                || enabledElem.GetBoolean(),
+                            DebugPort = debugPort
                         });
                     }
 
@@ -869,12 +922,13 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
         {
             AppExecutablePath = AppExecutablePath,
             YesAllowButtonText = string.IsNullOrWhiteSpace(YesAllowButtonText)
-                ? "Yes, allow this time"
+                ? AutomationConfig.DefaultYesAllowButtonText
                 : YesAllowButtonText.Trim(),
             // 监控目标：按界面勾选状态回写 Enabled，构建档案副本列表。
             Targets = TargetOptions.Select(option => option.ToProfile()).ToList(),
             EnableBackgroundScheduler = EnableBackgroundScheduler,
-            EnableKimiTerminalWatch = EnableKimiTerminalWatch,
+            SuspendSwitchWhileTyping = _suspendSwitchWhileTyping,
+            UserInputIdleSeconds = _userInputIdleSeconds,
             EnableBlockedNotification = EnableBlockedNotification,
             BlockedCommands = blockedList.Count > 0 ? blockedList : new AutomationConfig().BlockedCommands
         };
@@ -961,7 +1015,12 @@ public sealed class MainViewModel : ReactiveObject, IDisposable
                         string.Equals(t.TargetName, detail.TargetName, StringComparison.OrdinalIgnoreCase));
                     if (item != null)
                     {
-                        item.UpdateStatus(detail.IsConnected, detail.CdpPort, detail.ConfirmationCount);
+                        item.UpdateStatus(
+                            detail.IsConnected,
+                            detail.CdpPort,
+                            detail.ConfirmationCount,
+                            detail.IsProcessRunning,
+                            detail.StatusHint);
                     }
                 }
             }

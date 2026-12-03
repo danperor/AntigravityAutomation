@@ -70,8 +70,9 @@ public sealed class TrayService : ITrayService
         _hwndSource = HwndSource.FromHwnd(_hwnd);
         _hwndSource?.AddHook(WndProc);
 
-        // 提取应用程序默认图标（直接使用 Win32 API，无需 System.Drawing.Common 依赖）
-        var exePath = Environment.ProcessPath;
+        // 提取应用程序默认图标（优先从编译产物 exe 提取嵌入的 ApplicationIcon，无需 System.Drawing.Common 依赖）
+        var candidateExe = Path.Combine(AppContext.BaseDirectory, "AntigravityAutomation.exe");
+        var exePath = File.Exists(candidateExe) ? candidateExe : Environment.ProcessPath;
         if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
         {
             _iconHandle = PInvoke.ExtractIcon(exePath, 0);
@@ -286,8 +287,12 @@ public sealed class TrayService : ITrayService
         System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
         {
             var toolName = _schedulerService.ActiveConfig?.TargetCliDisplayName ?? "CLI";
+            var stagePrefix = _schedulerService.TotalStagesCount > 1
+                ? $"[阶段 {_schedulerService.CurrentStageIndex}/{_schedulerService.TotalStagesCount}] "
+                : string.Empty;
+            var remStr = $"{(int)Math.Max(0, remaining.TotalHours):D2}:{Math.Max(0, remaining.Minutes):D2}:{Math.Max(0, remaining.Seconds):D2}";
             var tip = _schedulerService.IsRunning
-                ? $"{toolName} 定时中: 剩余 {remaining:hh\\:mm\\:ss} (PID: {_schedulerService.ActiveConfig?.TargetProcessId})"
+                ? $"{toolName} {stagePrefix}剩余 {remStr} (PID: {_schedulerService.ActiveConfig?.TargetProcessId})"
                 : "Antigravity 自动确认工具 - 就绪";
             UpdateTooltip(tip);
         });
@@ -297,7 +302,8 @@ public sealed class TrayService : ITrayService
     {
         System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
         {
-            var title = e.Success ? "Claude 指令注入成功" : "Claude 指令注入失败";
+            var toolName = _schedulerService.ActiveConfig?.TargetCliDisplayName ?? "CLI";
+            var title = e.Success ? $"{toolName} 指令注入成功" : $"{toolName} 指令注入失败";
             ShowNotification(title, e.Message);
             UpdateTooltip("Antigravity 自动确认工具 - 就绪");
         });

@@ -20,6 +20,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <!-- 启用 WPF 支持 -->
     <UseWPF>true</UseWPF>
+    <!-- 确保 WPF 标记编译（MarkupCompilePass1 / _wpftmp）包含 PackageReference 及其源生成器资产 -->
+    <IncludePackageReferencesDuringMarkupCompilation>true</IncludePackageReferencesDuringMarkupCompilation>
     <!-- 使用最新 C# 语言版本 -->
     <LangVersion>latest</LangVersion>
     <!-- 忽略跨平台 API 分析器警告（本项目为专用 Windows WPF 应用） -->
@@ -28,6 +30,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- CsWin32 目标架构：x64 -->
     <CsWin32PlatformTarget>x64</CsWin32PlatformTarget>
+    <!-- 显式声明 RuntimeIdentifiers 包含 win-x64，确保开发阶段与 VS 发布前常规还原均包含 win-x64 依赖图 -->
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <!-- 输出编译器生成的 CsWin32 代码以供检查 -->
     <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
     <!-- 程序集信息 -->
@@ -37,6 +41,8 @@
     <Version>1.0.0</Version>
     <Company>Autoprocess</Company>
     <Product>AntigravityAutomation</Product>
+    <!-- 应用程序可执行文件与窗口图标（自动确认工具专属标识） -->
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <!-- 禁用 SDK 自动生成 AssemblyInfo：WPF 临时项目（_wpftmp）在编译 XAML 时会
          生成自己的 AssemblyInfo 并同时引用主项目的 AssemblyAttributes，导致
          TargetFrameworkAttribute 等特性重复（CS0579）。设为 false 后仅 WPF 临时
@@ -80,13 +86,27 @@
     <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="9.0.0" />
     <!-- CommunityToolkit.Mvvm：MVVM 源生成器辅助库（ObservableProperty/RelayCommand 等） -->
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.3.2" />
+    <!-- Quartz.NET：企业级精准任务调度框架，支持多阶段链式定时触发与失火补偿 (Misfire Handling) -->
+    <PackageReference Include="Quartz" Version="3.18.2" />
   </ItemGroup>
 
-  <!-- 将 appsettings.json 复制到输出目录，运行时读取默认配置 -->
+  <!-- 显式将 CsWin32 配置文件声明为 AdditionalFiles。
+       CsWin32 默认通过 NuGet 生成的 nuget.g.props 自动添加 NativeMethods.txt/json，
+       但 Visual Studio 发布（Publish）时，WPF 临时项目（_wpftmp）可能未导入该 props，
+       导致源生成器拿不到 NativeMethods.txt、不生成 Windows.Win32 命名空间（CS0234）。
+       先 Remove 再 Include，避免与 NuGet props 中的同名项重复。 -->
+  <ItemGroup>
+    <AdditionalFiles Remove="NativeMethods.txt;NativeMethods.json" />
+    <AdditionalFiles Include="NativeMethods.txt;NativeMethods.json" />
+  </ItemGroup>
+
+  <!-- 将 appsettings.json 复制到输出目录，运行时读取默认配置；将图标资产编译为 WPF 资源 -->
   <ItemGroup>
     <None Update="appsettings.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <Resource Include="Assets\app.ico" />
+    <Resource Include="Assets\app.png" />
   </ItemGroup>
 
   <!-- 排除临时探针项目与探针文件参与主项目编译：

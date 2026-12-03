@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- 关键配置：通知 WPF 标记编译第一阶段（MarkupCompilePass1 / _wpftmp）传递 PackageReference，而不是强制排除包还原导入 -->
+    <IncludePackageReferencesDuringMarkupCompilation>true</IncludePackageReferencesDuringMarkupCompilation>
+  </PropertyGroup>
+</Project>

@@ -18,6 +18,8 @@ namespace AntigravityAutomation.Models;
 /// <param name="EnterSent">是否成功发送 Enter 键（页面引用缺失时为 false）。</param>
 /// <param name="IsBlocked">是否因命中敏感高危命令规则而被安全拦截。</param>
 /// <param name="BlockReason">安全拦截的原因或命中的规则说明。</param>
+/// <param name="Source">处理来源："auto"（本工具自动批准，默认）/ "manual"（用户手动处理或代理侧撤销，
+/// 即审批卡片在本工具执行前已消失）。旧版审计记录无此字段，反序列化时自动落默认值 "auto"。</param>
 public sealed record ApprovalRecord(
     DateTimeOffset Timestamp,
     string TargetName,
@@ -26,4 +28,5 @@ public sealed record ApprovalRecord(
     bool Clicked,
     bool EnterSent,
     bool IsBlocked = false,
-    string? BlockReason = null);
+    string? BlockReason = null,
+    string Source = "auto");

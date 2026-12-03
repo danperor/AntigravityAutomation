@@ -108,7 +108,7 @@ public sealed class TerminalFinderService : ITerminalFinderService
                     {
                         var claudeChild = children.FirstOrDefault(c =>
                             c.ProcessName.Contains("claude", StringComparison.OrdinalIgnoreCase) ||
-                            c.ProcessName.Equals("node", StringComparison.OrdinalIgnoreCase));
+                            IsNodeProcessName(c.ProcessName));
 
                         if (claudeChild != null)
                         {
@@ -191,15 +191,38 @@ public sealed class TerminalFinderService : ITerminalFinderService
         PInvoke.FlashWindowEx(in fInfo);
     }
 
-    public IReadOnlyList<int> FindConsoleProcessIds(int targetProcessId)
+    public IReadOnlyList<int> FindConsoleProcessIds(int targetProcessId, TargetCliType? preferredCli = null)
     {
-        var result = new List<int>();
-        if (targetProcessId <= 0)
+        var (directPids, crossTreePids) = ResolveConsoleTargets(targetProcessId, preferredCli);
+        if (crossTreePids.Count == 0)
         {
-            return result;
+            return directPids;
         }
 
-        var parentChildMap = BuildProcessParentMap();
+        // 若目标进程树无直接控制台子孙（Windows Terminal -Embedding 托管），
+        // 且跨树匹配到唯一 CLI 进程时合并返回，便于 QuickEdit 关闭与文本兜底探测使用。
+        var merged = new List<int>(directPids.Count + crossTreePids.Count);
+        merged.AddRange(crossTreePids);
+        foreach (var pid in directPids)
+        {
+            if (!merged.Contains(pid))
+            {
+                merged.Add(pid);
+            }
+        }
+        return merged;
+    }
+
+    public (IReadOnlyList<int> DirectPids, IReadOnlyList<int> CrossTreeCliPids) ResolveConsoleTargets(
+        int targetProcessId,
+        TargetCliType? preferredCli = null)
+    {
+        if (targetProcessId <= 0)
+        {
+            return (Array.Empty<int>(), Array.Empty<int>());
+        }
+
+        var (parentChildMap, allProcesses) = BuildProcessSnapshot();
 
         // 广度优先递归遍历目标进程的所有后代进程
         var allDescendants = new List<ProcessInfoSnapshot>();
@@ -220,24 +243,86 @@ public sealed class TerminalFinderService : ITerminalFinderService
         }
 
         // 智能优先级排序：
-        // 1. 直接运行的 AI CLI 进程（kimi.exe、claude.exe）最高优先级
+        // 1. 直接运行的匹配目标 CLI 进程（kimi.exe、claude.exe）最高优先级
         // 2. 宿主控制台 Shell（powershell.exe、pwsh.exe、cmd.exe）
         // 3. node.exe 进程
         // 4. 其他后代进程
         // 5. 目标进程 targetProcessId 本身
-        var ordered = allDescendants
-            .OrderByDescending(p => p.ProcessName.Contains("kimi", StringComparison.OrdinalIgnoreCase) ||
-                                    p.ProcessName.Contains("claude", StringComparison.OrdinalIgnoreCase))
-            .ThenByDescending(p => p.ProcessName.Contains("powershell", StringComparison.OrdinalIgnoreCase) ||
-                                   p.ProcessName.Contains("pwsh", StringComparison.OrdinalIgnoreCase) ||
-                                   p.ProcessName.Contains("cmd", StringComparison.OrdinalIgnoreCase))
-            .ThenByDescending(p => p.ProcessName.Equals("node", StringComparison.OrdinalIgnoreCase))
+        var orderedDirect = allDescendants
+            .OrderByDescending(p => MatchesCliName(p.ProcessName, preferredCli))
+            .ThenByDescending(p => p.ProcessName.Contains("kimi", StringComparison.OrdinalIgnoreCase) ||
+                                   p.ProcessName.Contains("claude", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(p => IsShellProcessName(p.ProcessName))
+            .ThenByDescending(p => IsNodeProcessName(p.ProcessName))
             .Select(p => p.ProcessId)
             .ToList();
 
-        ordered.Add(targetProcessId);
-        return ordered.Distinct().ToList();
+        orderedDirect.Add(targetProcessId);
+        var directPids = orderedDirect.Distinct().ToList();
+
+        allProcesses.TryGetValue(targetProcessId, out var targetProc);
+        bool isWindowsTerminal = targetProc != null &&
+            targetProc.ProcessName.Contains("WindowsTerminal", StringComparison.OrdinalIgnoreCase);
+
+        if (!isWindowsTerminal)
+        {
+            return (directPids, Array.Empty<int>());
+        }
+
+        // 检测 Windows Terminal 进程树内是否已直接包含目标 CLI 进程（避免混合多标签页场景：
+        // 标签 1 是 COM -Embedding 托管的 claude.exe，标签 2 是 WT 内部新建的普通 powershell.exe，
+        // 若仅以存在 powershell.exe 就提前返回，会漏掉真正的 claude.exe 并误投到标签 2！）
+        bool hasDirectPreferredCli = preferredCli.HasValue
+            ? allDescendants.Any(p => MatchesCliName(p.ProcessName, preferredCli))
+            : allDescendants.Any(p =>
+                p.ProcessName.Contains("claude", StringComparison.OrdinalIgnoreCase) ||
+                p.ProcessName.Contains("kimi", StringComparison.OrdinalIgnoreCase));
+
+        if (hasDirectPreferredCli)
+        {
+            return (directPids, Array.Empty<int>());
+        }
+
+        // Windows 11 默认终端 COM (-Embedding) 托管模式兼容（含混合多标签页场景）：
+        // 在全局快照中寻找匹配目标 CLI 类型的独立控制台进程，交给调用方优先按缓冲区校验后走 WriteConsoleInput。
+        var crossTreeCli = allProcesses.Values
+            .Where(p => p.ProcessId != targetProcessId && MatchesCliName(p.ProcessName, preferredCli))
+            .OrderByDescending(p => p.ProcessId)
+            .Select(p => p.ProcessId)
+            .Distinct()
+            .ToList();
+
+        // 若找到了独立的跨树目标 CLI 进程，但进程树里只有无关普通 Shell（非目标 CLI），
+        // 则不在 DirectPids 里保留那些无关 Shell，防止误向其他标签页发送按键。
+        if (crossTreeCli.Count > 0 && preferredCli.HasValue)
+        {
+            return (new[] { targetProcessId }, crossTreeCli);
+        }
+
+        return (directPids, crossTreeCli);
     }
+
+    private static bool MatchesCliName(string processName, TargetCliType? preferredCli)
+    {
+        if (string.IsNullOrEmpty(processName)) return false;
+        return preferredCli switch
+        {
+            TargetCliType.Claude => processName.Contains("claude", StringComparison.OrdinalIgnoreCase),
+            TargetCliType.KimiCode => processName.Contains("kimi", StringComparison.OrdinalIgnoreCase),
+            _ => processName.Contains("claude", StringComparison.OrdinalIgnoreCase) ||
+                 processName.Contains("kimi", StringComparison.OrdinalIgnoreCase)
+        };
+    }
+
+    private static bool IsShellProcessName(string processName) =>
+        processName.Contains("powershell", StringComparison.OrdinalIgnoreCase) ||
+        processName.Contains("pwsh", StringComparison.OrdinalIgnoreCase) ||
+        processName.Equals("cmd", StringComparison.OrdinalIgnoreCase) ||
+        processName.Equals("cmd.exe", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsNodeProcessName(string processName) =>
+        processName.Equals("node", StringComparison.OrdinalIgnoreCase) ||
+        processName.Equals("node.exe", StringComparison.OrdinalIgnoreCase);
 
     #region 进程树快照分析
 
@@ -249,12 +334,18 @@ public sealed class TerminalFinderService : ITerminalFinderService
     /// </summary>
     private static Dictionary<int, List<ProcessInfoSnapshot>> BuildProcessParentMap()
     {
+        return BuildProcessSnapshot().ParentChildMap;
+    }
+
+    private static (Dictionary<int, List<ProcessInfoSnapshot>> ParentChildMap, Dictionary<int, ProcessInfoSnapshot> AllProcesses) BuildProcessSnapshot()
+    {
         var map = new Dictionary<int, List<ProcessInfoSnapshot>>();
+        var all = new Dictionary<int, ProcessInfoSnapshot>();
         var snapshot = PInvoke.CreateToolhelp32Snapshot(CREATE_TOOLHELP_SNAPSHOT_FLAGS.TH32CS_SNAPPROCESS, 0);
 
         if (snapshot.IsNull || (IntPtr)snapshot == new IntPtr(-1))
         {
-            return map;
+            return (map, all);
         }
 
         try
@@ -269,6 +360,8 @@ public sealed class TerminalFinderService : ITerminalFinderService
                         var pid = (int)entry.th32ProcessID;
                         var parentId = (int)entry.th32ParentProcessID;
                         var name = entry.szExeFile.ToString();
+                        var snap = new ProcessInfoSnapshot(pid, parentId, name);
+                        all[pid] = snap;
 
                         if (!map.TryGetValue(parentId, out var list))
                         {
@@ -276,7 +369,7 @@ public sealed class TerminalFinderService : ITerminalFinderService
                             map[parentId] = list;
                         }
 
-                        list.Add(new ProcessInfoSnapshot(pid, parentId, name));
+                        list.Add(snap);
                     } while (PInvoke.Process32NextW(snapshot, &entry));
                 }
             }
@@ -286,7 +379,7 @@ public sealed class TerminalFinderService : ITerminalFinderService
             PInvoke.CloseHandle(snapshot);
         }
 
-        return map;
+        return (map, all);
     }
 
     #endregion

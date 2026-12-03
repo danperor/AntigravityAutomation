@@ -1,4 +1,4 @@
-// 文件用途：WPF 应用程序代码后台。
+﻿// 文件用途：WPF 应用程序代码后台。
 // 职责：
 //   1. OnStartup：构建 ServiceCollection 注册三个后台服务（按命名约定），
 //      初始化 Serilog 全局 logger，构建 ServiceProvider 解析 MainViewModel，
@@ -9,7 +9,9 @@
 
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Threading;
 using AntigravityAutomation.Services;
 using AntigravityAutomation.ViewModels;
 using Microsoft.Extensions.DependencyInjection;
@@ -22,11 +24,58 @@ namespace AntigravityAutomation;
 /// </summary>
 public partial class App : System.Windows.Application
 {
+    [Flags]
+    private enum ExecutionState : uint
+    {
+        EsSystemRequired = 0x00000001,
+        EsDisplayRequired = 0x00000002,
+        EsContinuous = 0x80000000
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern ExecutionState SetThreadExecutionState(ExecutionState esFlags);
+
     // 依赖注入容器，OnExit 时释放。
     private ServiceProvider? _serviceProvider;
 
     // 日志服务引用，OnExit 时显式 Dispose 以刷新并关闭日志 Sink。
     private ILoggingService? _loggingService;
+
+    // 周期性刷新系统防休眠状态的定时器（防止系统或组策略超时重置空闲计时器）。
+    private DispatcherTimer? _keepAwakeTimer;
+
+    /// <summary>
+    /// 向操作系统声明保持系统与显示器唤醒，阻止自动进入睡眠/休眠。
+    /// </summary>
+    private static void ApplyPreventSleep()
+    {
+        try
+        {
+            SetThreadExecutionState(
+                ExecutionState.EsContinuous |
+                ExecutionState.EsSystemRequired |
+                ExecutionState.EsDisplayRequired);
+        }
+        catch
+        {
+            // 忽略极端环境下的异常。
+        }
+    }
+
+    /// <summary>
+    /// 退出时清除防休眠标志，恢复操作系统正常电源管理策略。
+    /// </summary>
+    private static void ClearPreventSleep()
+    {
+        try
+        {
+            SetThreadExecutionState(ExecutionState.EsContinuous);
+        }
+        catch
+        {
+            // 忽略。
+        }
+    }
 
     /// <summary>
     /// 应用启动事件处理。构建 DI 容器、初始化 Serilog、创建并显示主窗口。
@@ -37,6 +86,15 @@ public partial class App : System.Windows.Application
     {
         // 初始化 Serilog 全局 logger：按日期滚动写入 logs 目录，便于事后分析调试。
         InitializeSerilog();
+
+        // 启动时立即通知操作系统阻止系统休眠与息屏，并每 60 秒续期一次。
+        ApplyPreventSleep();
+        _keepAwakeTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromSeconds(60)
+        };
+        _keepAwakeTimer.Tick += (_, _) => ApplyPreventSleep();
+        _keepAwakeTimer.Start();
 
         // 构建依赖注入容器并注册服务。
         var serviceCollection = new ServiceCollection();
@@ -54,9 +112,18 @@ public partial class App : System.Windows.Application
         var schedulerService = _serviceProvider.GetRequiredService<IClaudeSchedulerService>();
         var hotkeyService = _serviceProvider.GetRequiredService<IGlobalHotkeyService>();
         var kimiWatcherService = _serviceProvider.GetRequiredService<IKimiTerminalWatcherService>();
+        var codeBuddyVm = _serviceProvider.GetRequiredService<CodeBuddyMonitorViewModel>();
+        var codeBuddyService = _serviceProvider.GetRequiredService<ICodeBuddyMonitorService>();
+        var claudeWatcherService = _serviceProvider.GetRequiredService<IClaudeCodeWatcherService>();
+
+        if (codeBuddyService.Config.AutoStartOnLaunch)
+        {
+            codeBuddyService.Start(codeBuddyService.Config);
+        }
 
         // 记入启动日志，便于确认界面层装配完成。
         _loggingService.LogInfo("Antigravity IDE 自动化工具启动完成，界面层已装配就绪");
+        _loggingService.LogInfo("已启用系统防休眠保护（阻止系统睡眠与息屏），程序运行期间保持本机唤醒", "电源守护");
 
         // 创建主窗口注入 ViewModel 并显示。
         var mainWindow = new MainWindow(
@@ -65,7 +132,10 @@ public partial class App : System.Windows.Application
             claudeVm,
             schedulerService,
             hotkeyService,
-            kimiWatcherService);
+            kimiWatcherService,
+            codeBuddyVm,
+            codeBuddyService,
+            claudeWatcherService);
         MainWindow = mainWindow;
         mainWindow.Show();
     }
@@ -77,7 +147,11 @@ public partial class App : System.Windows.Application
     /// <param name="e">退出事件参数。</param>
     private void OnExit(object sender, ExitEventArgs e)
     {
-        _loggingService?.LogInfo("Antigravity IDE 自动化工具退出，开始释放资源");
+        _keepAwakeTimer?.Stop();
+        _keepAwakeTimer = null;
+        ClearPreventSleep();
+
+        _loggingService?.LogInfo("Antigravity IDE 自动化工具退出，已恢复系统默认休眠策略，开始释放资源");
 
         // 释放日志服务（若其实现 IDisposable，会刷新并关闭日志 Sink）。
         if (_loggingService is IDisposable disposableLoggingService)
@@ -119,10 +193,15 @@ public partial class App : System.Windows.Application
         services.AddSingleton<ITerminalInjectionService, TerminalInjectionService>();
         services.AddSingleton<IClaudeSchedulerService, ClaudeSchedulerService>();
         services.AddSingleton<IKimiTerminalWatcherService, KimiTerminalWatcherService>();
+        services.AddSingleton<IClaudeCodeWatcherService, ClaudeCodeWatcherService>();
         services.AddSingleton<IGlobalHotkeyService, GlobalHotkeyService>();
         services.AddSingleton<ITrayService, TrayService>();
         services.AddSingleton<INotificationService, NotificationService>();
         services.AddSingleton<ClaudeSchedulerViewModel>();
+
+        // CodeBuddy CN 独立 5 小时限额监控与自动重试服务
+        services.AddSingleton<ICodeBuddyMonitorService, CodeBuddyMonitorService>();
+        services.AddSingleton<CodeBuddyMonitorViewModel>();
 
         // 主视图模型：单例，整个应用生命周期共享一个 ViewModel 实例。
         services.AddSingleton<MainViewModel>();

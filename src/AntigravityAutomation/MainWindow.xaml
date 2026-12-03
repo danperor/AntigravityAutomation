@@ -15,8 +15,9 @@
         xmlns:vm="clr-namespace:AntigravityAutomation.ViewModels"
         xmlns:models="clr-namespace:AntigravityAutomation.Models"
         Title="Antigravity 自动确认工具"
-        Height="620" Width="660"
-        MinHeight="460" MinWidth="540"
+        Icon="/Assets/app.ico"
+        Height="620" Width="750"
+        MinHeight="460" MinWidth="580"
         WindowStartupLocation="CenterScreen"
         ResizeMode="CanResize"
         Background="#1E1E2E"
@@ -235,12 +236,18 @@
                     </Ellipse.Style>
                 </Ellipse>
 
-                <!-- 标题文字 -->
-                <TextBlock Grid.Column="1"
-                           Text="Antigravity 自动确认工具"
-                           FontSize="16" FontWeight="SemiBold"
-                           Foreground="#F0F0F0"
-                           VerticalAlignment="Center" />
+                <!-- 标题栏品牌图标与文字 -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Image Source="/Assets/app.png"
+                           Width="24" Height="24"
+                           Margin="0,0,8,0"
+                           VerticalAlignment="Center"
+                           RenderOptions.BitmapScalingMode="HighQuality" />
+                    <TextBlock Text="Antigravity 自动确认工具"
+                               FontSize="16" FontWeight="SemiBold"
+                               Foreground="#F0F0F0"
+                               VerticalAlignment="Center" />
+                </StackPanel>
 
                 <!-- 状态文字 -->
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -278,10 +285,18 @@
                     <Button x:Name="OpenClaudeSchedulerButton"
                             Content="⏱️ CLI 终端调度与审批"
                             Style="{StaticResource SecondaryButtonStyle}"
-                            MinWidth="160"
+                            MinWidth="150"
                             Margin="10,0,0,0"
                             Click="OpenClaudeSchedulerButton_Click"
                             ToolTip="打开独立配置弹窗：支持终端定时唤醒，以及 Kimi 选项打断自动获焦与一键审批" />
+                    <!-- 🤖 CodeBuddy CN 独立监控与配置入口按钮 -->
+                    <Button x:Name="OpenCodeBuddyMonitorButton"
+                            Content="🤖 CodeBuddy 监控"
+                            Style="{StaticResource SecondaryButtonStyle}"
+                            MinWidth="140"
+                            Margin="10,0,0,0"
+                            Click="OpenCodeBuddyMonitorButton_Click"
+                            ToolTip="打开独立的 CodeBuddy CN 5小时限额监控与配置窗口：自动识别重置时间、保存现场、调起窗口点击“重试”并恢复原工作现场" />
                 </StackPanel>
 
                 <!-- 目标工具独立监控状态区域（分别展示 Antigravity 与 Antigravity IDE 的连接、监控与次数） -->
@@ -338,26 +353,40 @@
                                             <TextBlock Text="{Binding TargetName}" FontWeight="Bold" FontSize="13" Foreground="#FFFFFF" VerticalAlignment="Center" />
                                         </StackPanel>
 
-                                        <!-- 调试重启按钮 -->
+                                        <!-- 调试重启按钮（进程已运行但未开调试端口时高亮提示） -->
                                         <Button Grid.Column="1"
                                                 Content="调试重启"
                                                 Command="{Binding RestartCommand}"
-                                                Style="{StaticResource SecondaryButtonStyle}"
                                                 Height="22" FontSize="11" Padding="8,0"
-                                                ToolTip="以 --remote-debugging-port 调试模式重启该应用" />
+                                                ToolTip="以 --remote-debugging-port 调试模式重启该应用（保留原有启动参数）">
+                                            <Button.Style>
+                                                <Style TargetType="Button" BasedOn="{StaticResource SecondaryButtonStyle}">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsRunningWithoutDebugPort}" Value="True">
+                                                            <Setter Property="Background" Value="#E65100" />
+                                                            <Setter Property="Foreground" Value="#FFFFFF" />
+                                                            <Setter Property="FontWeight" Value="SemiBold" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Button.Style>
+                                        </Button>
                                     </Grid>
 
                                     <!-- 分割线 -->
                                     <Border Grid.Row="0" VerticalAlignment="Bottom" Height="1" Background="#32324A" Margin="0,0,0,0" />
 
                                     <!-- 第 1 行：连接状态 -->
-                                    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,7,0,5" VerticalAlignment="Center">
+                                    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,7,0,5" VerticalAlignment="Center" ToolTip="{Binding ConnectionStatusToolTip}">
                                         <TextBlock Text="连接: " Foreground="{StaticResource MutedTextBrush}" FontSize="12" VerticalAlignment="Center" />
                                         <Ellipse Width="8" Height="8" Margin="2,0,5,0" VerticalAlignment="Center">
                                             <Ellipse.Style>
                                                 <Style TargetType="Ellipse">
                                                     <Setter Property="Fill" Value="{StaticResource MutedTextBrush}" />
                                                     <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsRunningWithoutDebugPort}" Value="True">
+                                                            <Setter Property="Fill" Value="{StaticResource AccentOrangeBrush}" />
+                                                        </DataTrigger>
                                                         <DataTrigger Binding="{Binding IsConnected}" Value="True">
                                                             <Setter Property="Fill" Value="{StaticResource AccentGreenBrush}" />
                                                         </DataTrigger>
@@ -365,11 +394,15 @@
                                                 </Style>
                                             </Ellipse.Style>
                                         </Ellipse>
-                                        <TextBlock Text="{Binding ConnectionStatusText}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding ConnectionStatusText}">
+                                        <TextBlock Text="{Binding ConnectionStatusText}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding ConnectionStatusToolTip}">
                                             <TextBlock.Style>
                                                 <Style TargetType="TextBlock">
                                                     <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}" />
                                                     <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsRunningWithoutDebugPort}" Value="True">
+                                                            <Setter Property="Foreground" Value="{StaticResource AccentOrangeBrush}" />
+                                                            <Setter Property="FontWeight" Value="SemiBold" />
+                                                        </DataTrigger>
                                                         <DataTrigger Binding="{Binding IsConnected}" Value="True">
                                                             <Setter Property="Foreground" Value="{StaticResource AccentGreenBrush}" />
                                                             <Setter Property="FontWeight" Value="SemiBold" />
@@ -464,7 +497,7 @@
                                  Style="{StaticResource DarkTextBoxStyle}"
                                  Text="{Binding YesAllowButtonText, UpdateSourceTrigger=PropertyChanged}"
                                  Margin="0,0,8,6"
-                                 ToolTip="匹配的交互行文本（不区分大小写，默认：Yes, allow this time）" />
+                                 ToolTip="匹配的交互行文本（不区分大小写，多个短语用分号 ; 或换行分隔，默认：Yes, allow this time; yes,allow this time）" />
                         <Button Grid.Row="0" Grid.Column="3"
                                 Content="保存配置"
                                 Style="{StaticResource SecondaryButtonStyle}"
@@ -545,45 +578,62 @@
 
 
 
-                        <!-- 第 4 行：Kimi CLI 终端联动 -->
+                        <!-- 第 4 行：高危命令拦截黑名单 -->
                         <TextBlock Grid.Row="4" Grid.Column="0"
-                                   Text="Kimi 联动："
-                                   Foreground="{StaticResource MutedTextBrush}"
-                                   VerticalAlignment="Center"
-                                   Margin="0,0,8,6" />
-                        <CheckBox Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="3"
-                                  Content="自动联动监控运行中的 Kimi CLI 终端打断并执行审批 (Zero Focus Stealing 静默模式)"
-                                  IsChecked="{Binding EnableKimiTerminalWatch}"
-                                  Foreground="#E0E0E0"
-                                  VerticalAlignment="Center"
-                                  Margin="0,0,0,6"
-                                  ToolTip="开启后，点击开始监控将同步后台守护运行中的 Kimi Code 终端，自动响应选项打断" />
-
-                        <!-- 第 5 行：高危命令拦截黑名单 -->
-                        <TextBlock Grid.Row="5" Grid.Column="0"
                                    Text="高危拦截："
                                    Foreground="{StaticResource MutedTextBrush}"
                                    VerticalAlignment="Center"
                                    Margin="0,0,8,0" />
-                        <TextBox Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="3"
+                        <TextBox Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="3"
                                  Style="{StaticResource DarkTextBoxStyle}"
                                  Text="{Binding BlockedCommandsText, UpdateSourceTrigger=PropertyChanged}"
                                  Margin="0,0,0,6"
                                  ToolTip="敏感高危命令黑名单（逗号分隔）。包含这些关键词的操作将跳过自动批准，交由人工确认。" />
 
-                        <!-- 第 6 行：高危阻塞 Toast 通知提醒 -->
-                        <TextBlock Grid.Row="6" Grid.Column="0"
+                        <!-- 第 5 行：高危阻塞 Toast 通知提醒 -->
+                        <TextBlock Grid.Row="5" Grid.Column="0"
                                    Text="阻塞通知："
                                    Foreground="{StaticResource MutedTextBrush}"
                                    VerticalAlignment="Center"
-                                   Margin="0,0,8,0" />
-                        <CheckBox Grid.Row="6" Grid.Column="1" Grid.ColumnSpan="3"
+                                   Margin="0,0,8,6" />
+                        <CheckBox Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="3"
                                   Content="高危命令阻塞时发送系统 Toast 通知提醒 (推荐开启，支持点击直达)"
                                   IsChecked="{Binding EnableBlockedNotification}"
                                   Foreground="#E0E0E0"
                                   VerticalAlignment="Center"
-                                  Margin="0,0,0,0"
+                                  Margin="0,0,0,6"
                                   ToolTip="当自动确认工具检测到高危命令并暂停批准等待人工核对时，向 Windows 发送横幅通知与提示音" />
+
+                        <!-- 第 6 行：全局输入避让（防打字/操作时抢焦点） -->
+                        <TextBlock Grid.Row="6" Grid.Column="0"
+                                   Text="输入避让："
+                                   Foreground="{StaticResource MutedTextBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,8,0" />
+                        <StackPanel Grid.Row="6" Grid.Column="1" Grid.ColumnSpan="3"
+                                    Orientation="Horizontal"
+                                    VerticalAlignment="Center">
+                            <CheckBox Content="全局打字/操作时避让防抢焦点"
+                                      IsChecked="{Binding SuspendSwitchWhileTyping}"
+                                      Foreground="#E0E0E0"
+                                      VerticalAlignment="Center"
+                                      ToolTip="开启后，在 Antigravity 或任何其他软件打字/操作/输入法组词时暂停自动批准与会话切换，等待连续空闲达设定秒数后再执行" />
+                            <TextBlock Text="空闲阈值："
+                                       Foreground="{StaticResource MutedTextBrush}"
+                                       VerticalAlignment="Center"
+                                       Margin="14,0,4,0" />
+                            <TextBox Width="48"
+                                     Style="{StaticResource DarkTextBoxStyle}"
+                                     HorizontalContentAlignment="Center"
+                                     IsEnabled="{Binding SuspendSwitchWhileTyping}"
+                                     Text="{Binding UserInputIdleSecondsText, UpdateSourceTrigger=PropertyChanged}"
+                                     ToolTip="键鼠连续空闲达到该秒数后才允许自动批准与切换会话（范围 0.5～300 秒，常用 3 或 5 秒；修改实时生效，点「保存配置」持久化）" />
+                            <TextBlock Text="秒（推荐 3～5 秒，修改即时生效）"
+                                       Foreground="{StaticResource MutedTextBrush}"
+                                       FontSize="11"
+                                       VerticalAlignment="Center"
+                                       Margin="6,0,0,0" />
+                        </StackPanel>
                     </Grid>
                 </Expander>
             </StackPanel>
