@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -19,34 +20,36 @@ namespace AntigravityAutomation.Services;
 /// </summary>
 public sealed class TrayService : ITrayService
 {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint RegisterWindowMessage(string lpString);
+
     private const uint WM_USER = 0x0400;
     private const uint WM_TRAYICON = WM_USER + 1024;
     private const uint TRAY_ICON_ID = 1001;
-
-    private const uint NIM_ADD = 0x00000000;
-    private const uint NIM_MODIFY = 0x00000001;
-    private const uint NIM_DELETE = 0x00000002;
-
-    private const uint NIF_MESSAGE = 0x00000001;
-    private const uint NIF_ICON = 0x00000002;
-    private const uint NIF_TIP = 0x00000004;
-    private const uint NIF_INFO = 0x00000010;
-
-    private const uint NIIF_INFO = 0x00000001;
 
     private const int WM_LBUTTONUP = 0x0202;
     private const int WM_RBUTTONUP = 0x0205;
     private const int WM_LBUTTONDBLCLK = 0x0203;
 
+    private const string DefaultTooltip = "Antigravity 自动确认工具 - 就绪";
+
     private readonly IClaudeSchedulerService _schedulerService;
     private readonly IKimiTerminalWatcherService _kimiWatcherService;
+    private readonly List<Window> _hiddenOwnedWindows = new();
     private Window? _mainWindow;
     private Action? _openClaudeSchedulerAction;
+    private Action? _exitApplicationAction;
     private IntPtr _hwnd;
     private HwndSource? _hwndSource;
     private DestroyIconSafeHandle? _iconHandle;
     private HICON _hIcon = HICON.Null;
+    private uint _taskbarCreatedMessage;
+    private string _lastTooltip = DefaultTooltip;
+    private WindowState _restoreWindowState = WindowState.Normal;
+    private bool _isInitialized;
     private bool _isIconAdded;
+    private bool _hasShownTrayHint;
+    private bool _disposed;
     private ContextMenu? _trayContextMenu;
 
     public TrayService(
@@ -61,14 +64,29 @@ public sealed class TrayService : ITrayService
         _schedulerService.ExecutionCompleted += OnSchedulerExecutionCompleted;
     }
 
-    public void Initialize(Window mainWindow, Action openClaudeSchedulerAction)
+    public void Initialize(Window mainWindow, Action openClaudeSchedulerAction, Action? exitApplicationAction = null)
     {
+        if (_isInitialized)
+        {
+            return;
+        }
+
         _mainWindow = mainWindow ?? throw new ArgumentNullException(nameof(mainWindow));
         _openClaudeSchedulerAction = openClaudeSchedulerAction;
+        _exitApplicationAction = exitApplicationAction;
+        _isInitialized = true;
+
+        if (_mainWindow.WindowState != WindowState.Minimized)
+        {
+            _restoreWindowState = _mainWindow.WindowState;
+        }
+        _mainWindow.StateChanged += OnMainWindowStateChanged;
+        _mainWindow.Closed += OnMainWindowClosed;
 
         _hwnd = new WindowInteropHelper(_mainWindow).EnsureHandle();
         _hwndSource = HwndSource.FromHwnd(_hwnd);
         _hwndSource?.AddHook(WndProc);
+        _taskbarCreatedMessage = RegisterWindowMessage("TaskbarCreated");
 
         // 提取应用程序默认图标（优先从编译产物 exe 提取嵌入的 ApplicationIcon，无需 System.Drawing.Common 依赖）
         var candidateExe = Path.Combine(AppContext.BaseDirectory, "AntigravityAutomation.exe");
@@ -90,11 +108,13 @@ public sealed class TrayService : ITrayService
         BuildTrayContextMenu();
 
         // 注册系统托盘图标
-        AddNotifyIcon("Antigravity 自动确认工具 - 就绪");
+        AddNotifyIcon(_lastTooltip);
     }
 
     public void UpdateTooltip(string tipText)
     {
+        _lastTooltip = string.IsNullOrWhiteSpace(tipText) ? DefaultTooltip : tipText;
+
         if (!_isIconAdded || _hwnd == IntPtr.Zero)
         {
             return;
@@ -102,7 +122,7 @@ public sealed class TrayService : ITrayService
 
         var data = CreateNotifyData();
         data.uFlags = NOTIFY_ICON_DATA_FLAGS.NIF_TIP;
-        data.szTip = tipText.Length > 120 ? string.Concat(tipText.AsSpan(0, 117), "...") : tipText;
+        data.szTip = _lastTooltip.Length > 120 ? string.Concat(_lastTooltip.AsSpan(0, 117), "...") : _lastTooltip;
 
         PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_MODIFY, in data);
     }
@@ -130,14 +150,56 @@ public sealed class TrayService : ITrayService
             return;
         }
 
-        _mainWindow.WindowState = WindowState.Minimized;
-        _mainWindow.Hide();
+        if (!_mainWindow.Dispatcher.CheckAccess())
+        {
+            _mainWindow.Dispatcher.Invoke(MinimizeToTray);
+            return;
+        }
+
+        if (!_isIconAdded && _hwnd != IntPtr.Zero)
+        {
+            AddNotifyIcon(_lastTooltip);
+        }
+
+        if (_mainWindow.WindowState != WindowState.Minimized)
+        {
+            _restoreWindowState = _mainWindow.WindowState;
+        }
+
+        // 清理已关闭的旧子窗口记录，并将当前仍可见的子窗口一并隐藏到托盘
+        _hiddenOwnedWindows.RemoveAll(w => !w.IsLoaded);
+        foreach (Window owned in _mainWindow.OwnedWindows)
+        {
+            if (owned.IsVisible)
+            {
+                if (!_hiddenOwnedWindows.Contains(owned))
+                {
+                    _hiddenOwnedWindows.Add(owned);
+                }
+                owned.Hide();
+            }
+        }
+
+        // 先 Hide 再取消 ShowInTaskbar：彻底从屏幕和任务栏隐藏，同时避免窗口状态闪烁
+        if (_mainWindow.IsVisible)
+        {
+            _mainWindow.Hide();
+        }
+        if (_mainWindow.ShowInTaskbar)
+        {
+            _mainWindow.ShowInTaskbar = false;
+        }
 
         if (_schedulerService.IsRunning)
         {
             var toolName = _schedulerService.ActiveConfig?.TargetCliDisplayName ?? "CLI";
             var remain = _schedulerService.RemainingTime;
             ShowNotification("已转入后台运行", $"{toolName} 定时任务正在执行中 (剩余: {remain:hh\\:mm\\:ss})");
+        }
+        else if (!_hasShownTrayHint)
+        {
+            _hasShownTrayHint = true;
+            ShowNotification("已最小化到系统托盘", "点击托盘图标可恢复主窗口，右键托盘图标选择“退出程序”可完全退出。");
         }
     }
 
@@ -148,9 +210,61 @@ public sealed class TrayService : ITrayService
             return;
         }
 
-        _mainWindow.Show();
-        _mainWindow.WindowState = WindowState.Normal;
+        if (!_mainWindow.Dispatcher.CheckAccess())
+        {
+            _mainWindow.Dispatcher.Invoke(RestoreFromTray);
+            return;
+        }
+
+        if (_trayContextMenu != null && _trayContextMenu.IsOpen)
+        {
+            _trayContextMenu.IsOpen = false;
+        }
+
+        if (!_mainWindow.ShowInTaskbar)
+        {
+            _mainWindow.ShowInTaskbar = true;
+        }
+        if (!_mainWindow.IsVisible)
+        {
+            _mainWindow.Show();
+        }
+        if (_mainWindow.WindowState == WindowState.Minimized)
+        {
+            _mainWindow.WindowState = _restoreWindowState;
+        }
+
+        if (_hiddenOwnedWindows.Count > 0)
+        {
+            foreach (var child in _hiddenOwnedWindows)
+            {
+                if (child.IsLoaded && !child.IsVisible)
+                {
+                    child.Show();
+                }
+            }
+            _hiddenOwnedWindows.Clear();
+        }
+
         _mainWindow.Activate();
+        if (_hwnd != IntPtr.Zero)
+        {
+            PInvoke.SetForegroundWindow((HWND)_hwnd);
+            PInvoke.BringWindowToTop((HWND)_hwnd);
+        }
+    }
+
+    private void OnMainWindowStateChanged(object? sender, EventArgs e)
+    {
+        if (_mainWindow != null && _mainWindow.WindowState != WindowState.Minimized)
+        {
+            _restoreWindowState = _mainWindow.WindowState;
+        }
+    }
+
+    private void OnMainWindowClosed(object? sender, EventArgs e)
+    {
+        RemoveNotifyIcon();
     }
 
     private void AddNotifyIcon(string initialTip)
@@ -159,7 +273,7 @@ public sealed class TrayService : ITrayService
         data.uFlags = NOTIFY_ICON_DATA_FLAGS.NIF_MESSAGE | NOTIFY_ICON_DATA_FLAGS.NIF_ICON | NOTIFY_ICON_DATA_FLAGS.NIF_TIP;
         data.uCallbackMessage = WM_TRAYICON;
         data.hIcon = _hIcon;
-        data.szTip = initialTip;
+        data.szTip = initialTip.Length > 120 ? string.Concat(initialTip.AsSpan(0, 117), "...") : initialTip;
 
         _isIconAdded = PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_ADD, in data);
     }
@@ -191,9 +305,17 @@ public sealed class TrayService : ITrayService
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (_taskbarCreatedMessage != 0 && (uint)msg == _taskbarCreatedMessage)
+        {
+            // 资源管理器重启后自动重新注册托盘图标，防止隐藏窗口无法找回
+            _isIconAdded = false;
+            AddNotifyIcon(_lastTooltip);
+            return IntPtr.Zero;
+        }
+
         if (msg == (int)WM_TRAYICON)
         {
-            var eventType = lParam.ToInt32();
+            var eventType = (int)(lParam.ToInt64() & 0xFFFF);
             if (eventType == WM_LBUTTONDBLCLK || eventType == WM_LBUTTONUP)
             {
                 RestoreFromTray();
@@ -217,8 +339,15 @@ public sealed class TrayService : ITrayService
         }
 
         PInvoke.SetForegroundWindow((HWND)_hwnd);
+        _trayContextMenu.IsOpen = false;
         _trayContextMenu.Placement = PlacementMode.MousePoint;
         _trayContextMenu.IsOpen = true;
+
+        // 主窗口隐藏时，将菜单对应的 Popup 窗口设为前台窗口，确保点击菜单外任意位置可自动收起菜单
+        if (PresentationSource.FromVisual(_trayContextMenu) is HwndSource popupSource)
+        {
+            PInvoke.SetForegroundWindow((HWND)popupSource.Handle);
+        }
     }
 
     private void BuildTrayContextMenu()
@@ -249,7 +378,7 @@ public sealed class TrayService : ITrayService
         {
             var toolName = _schedulerService.ActiveConfig?.TargetCliDisplayName ?? "CLI";
             _schedulerService.CancelSchedule();
-            UpdateTooltip("Antigravity 自动确认工具 - 就绪");
+            UpdateTooltip(DefaultTooltip);
             ShowNotification("已取消定时", $"{toolName} 终端定时任务已中止。");
         };
         menu.Items.Add(itemCancel);
@@ -275,7 +404,19 @@ public sealed class TrayService : ITrayService
         var itemExit = new MenuItem { Header = "❌ 退出程序" };
         itemExit.Click += (_, _) =>
         {
-            System.Windows.Application.Current.Shutdown();
+            if (_trayContextMenu != null)
+            {
+                _trayContextMenu.IsOpen = false;
+            }
+
+            if (_exitApplicationAction != null)
+            {
+                _exitApplicationAction.Invoke();
+            }
+            else
+            {
+                System.Windows.Application.Current.Shutdown();
+            }
         };
         menu.Items.Add(itemExit);
 
@@ -293,7 +434,7 @@ public sealed class TrayService : ITrayService
             var remStr = $"{(int)Math.Max(0, remaining.TotalHours):D2}:{Math.Max(0, remaining.Minutes):D2}:{Math.Max(0, remaining.Seconds):D2}";
             var tip = _schedulerService.IsRunning
                 ? $"{toolName} {stagePrefix}剩余 {remStr} (PID: {_schedulerService.ActiveConfig?.TargetProcessId})"
-                : "Antigravity 自动确认工具 - 就绪";
+                : DefaultTooltip;
             UpdateTooltip(tip);
         });
     }
@@ -305,14 +446,25 @@ public sealed class TrayService : ITrayService
             var toolName = _schedulerService.ActiveConfig?.TargetCliDisplayName ?? "CLI";
             var title = e.Success ? $"{toolName} 指令注入成功" : $"{toolName} 指令注入失败";
             ShowNotification(title, e.Message);
-            UpdateTooltip("Antigravity 自动确认工具 - 就绪");
+            UpdateTooltip(DefaultTooltip);
         });
     }
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+
         _schedulerService.CountdownTick -= OnSchedulerCountdownTick;
         _schedulerService.ExecutionCompleted -= OnSchedulerExecutionCompleted;
+        if (_mainWindow != null)
+        {
+            _mainWindow.StateChanged -= OnMainWindowStateChanged;
+            _mainWindow.Closed -= OnMainWindowClosed;
+        }
         RemoveNotifyIcon();
         _iconHandle?.Dispose();
         _hwndSource?.RemoveHook(WndProc);
