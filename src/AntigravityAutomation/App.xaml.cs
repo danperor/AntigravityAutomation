@@ -137,6 +137,7 @@ public partial class App : System.Windows.Application
             codeBuddyService,
             claudeWatcherService);
         MainWindow = mainWindow;
+        SessionEnding += (_, _) => mainWindow.PrepareForExit();
         mainWindow.Show();
     }
 

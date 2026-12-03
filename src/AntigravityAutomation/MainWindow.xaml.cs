@@ -33,6 +33,7 @@ public partial class MainWindow : Window
     private readonly ICodeBuddyMonitorService? _codeBuddyMonitorService;
     private ClaudeSchedulerWindow? _claudeWindow;
     private CodeBuddyMonitorWindow? _codeBuddyWindow;
+    private bool _allowClose;
 
     /// <summary>
     /// 无参构造函数。供 XAML 设计器与单元测试使用；运行时优先使用带 ViewModel 的构造函数。
@@ -76,7 +77,7 @@ public partial class MainWindow : Window
 
         Loaded += (_, _) =>
         {
-            _trayService?.Initialize(this, OpenClaudeSchedulerWindow);
+            _trayService?.Initialize(this, OpenClaudeSchedulerWindow, ExitApplication);
 
             // 注册全局热键 Ctrl + Alt + A：任何窗口下一键激活 Kimi 并执行审批
             _globalHotkeyService?.Register(this, async () =>
@@ -229,6 +230,10 @@ public partial class MainWindow : Window
         }
         else
         {
+            if (!_claudeWindow.IsVisible)
+            {
+                _claudeWindow.Show();
+            }
             _claudeWindow.WindowState = WindowState.Normal;
             _claudeWindow.Activate();
         }
@@ -261,6 +266,10 @@ public partial class MainWindow : Window
         }
         else
         {
+            if (!_codeBuddyWindow.IsVisible)
+            {
+                _codeBuddyWindow.Show();
+            }
             _codeBuddyWindow.WindowState = WindowState.Normal;
             _codeBuddyWindow.Activate();
         }
@@ -271,72 +280,38 @@ public partial class MainWindow : Window
         OpenCodeBuddyMonitorWindow();
     }
 
+    /// <summary>
+    /// 标记允许主窗口真正关闭（用于托盘右键退出或系统关机/注销）。
+    /// </summary>
+    public void PrepareForExit()
+    {
+        _allowClose = true;
+    }
+
+    /// <summary>
+    /// 彻底退出应用程序（由托盘图标右键菜单“退出程序”触发）。
+    /// </summary>
+    public void ExitApplication()
+    {
+        _allowClose = true;
+        _globalHotkeyService?.Unregister();
+        Application.Current.Shutdown();
+    }
+
     protected override void OnClosing(CancelEventArgs e)
     {
-        var runningTasks = new System.Collections.Generic.List<string>();
-
-        if (_claudeCodeWatcherService != null && _claudeCodeWatcherService.IsWatching)
+        // 点击窗口右上角“×”或关闭操作时，拦截关闭并最小化到系统托盘；
+        // 仅当通过托盘右键“退出程序”或系统关机/注销触发时才真正退出。
+        if (!_allowClose)
         {
-            runningTasks.Add("Claude Code 自动审批守护");
-        }
-        if (_kimiTerminalWatcherService != null && _kimiTerminalWatcherService.IsWatching)
-        {
-            runningTasks.Add("Kimi 自动审批守护");
-        }
-        if (_claudeSchedulerService != null && _claudeSchedulerService.IsRunning)
-        {
-            runningTasks.Add("CLI 终端定时调度任务");
-        }
-        if (_codeBuddyMonitorService != null && _codeBuddyMonitorService.IsRunning)
-        {
-            runningTasks.Add("CodeBuddy 5小时限额监控");
-        }
-
-        if (runningTasks.Count > 0)
-        {
-            // 若主界面的 Antigravity 监控也在同步运行，一并展示在状态胶囊中便于全局知情
-            if (_viewModel != null && _viewModel.IsRunning)
-            {
-                runningTasks.Add("Antigravity 自动确认监控");
-            }
-
-            var dialog = new CloseConfirmDialog(runningTasks);
-            if (IsVisible && WindowState != WindowState.Minimized)
-            {
-                dialog.Owner = this;
-                dialog.WindowStartupLocation = WindowStartupLocation.CenterOwner;
-            }
-            else
-            {
-                dialog.WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            }
-            dialog.ShowDialog();
-
-            if (dialog.SelectedAction == CloseConfirmAction.MinimizeToTray)
-            {
-                e.Cancel = true;
-                _trayService?.MinimizeToTray();
-                return;
-            }
-            else if (dialog.SelectedAction == CloseConfirmAction.Cancel)
-            {
-                e.Cancel = true;
-                return;
-            }
+            e.Cancel = true;
+            // WPF 在 OnClosing 执行期间内部 _isClosing 仍为 true，直接同步 Hide() 可能导致隐藏失效或滞留在任务栏；
+            // 推迟到 OnClosing 返回后执行，确保窗口彻底收进系统托盘。
+            Dispatcher.BeginInvoke(() => _trayService?.MinimizeToTray());
+            return;
         }
 
         _globalHotkeyService?.Unregister();
         base.OnClosing(e);
-    }
-
-    protected override void OnStateChanged(EventArgs e)
-    {
-        base.OnStateChanged(e);
-        var bgRunning = (_claudeSchedulerService != null && _claudeSchedulerService.IsRunning) || (_codeBuddyMonitorService != null && _codeBuddyMonitorService.IsRunning) || (_claudeCodeWatcherService != null && _claudeCodeWatcherService.IsWatching) || (_kimiTerminalWatcherService != null && _kimiTerminalWatcherService.IsWatching);
-
-        if (WindowState == WindowState.Minimized && bgRunning)
-        {
-            _trayService?.MinimizeToTray();
-        }
     }
 }

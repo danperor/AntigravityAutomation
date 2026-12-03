@@ -13,7 +13,8 @@ public interface ITrayService : IDisposable
     /// </summary>
     /// <param name="mainWindow">WPF 主窗口实例。</param>
     /// <param name="openClaudeSchedulerAction">打开 Claude 定时器窗口的回调。</param>
-    void Initialize(Window mainWindow, Action openClaudeSchedulerAction);
+    /// <param name="exitApplicationAction">从托盘菜单彻底退出应用程序的回调（可选）。</param>
+    void Initialize(Window mainWindow, Action openClaudeSchedulerAction, Action? exitApplicationAction = null);
 
     /// <summary>
     /// 更新托盘悬停提示文字 (Tooltip)。
