@@ -17,11 +17,15 @@ namespace AntigravityAutomation.Models;
 /// <param name="IsConnected">是否已通过 CDP 连接。</param>
 /// <param name="CdpPort">当前连接的 CDP 调试端口号（未连接时为 0）。</param>
 /// <param name="ConfirmationCount">本次运行该目标已确认交互项的次数。</param>
+/// <param name="IsProcessRunning">目标可执行文件进程当前是否已在运行（用于区分"未启动"与"已运行但未开调试端口"）。</param>
+/// <param name="StatusHint">附加状态诊断说明（用于界面悬停提示）。</param>
 public sealed record TargetStatistics(
     string TargetName,
     bool IsConnected,
     int CdpPort,
-    int ConfirmationCount);
+    int ConfirmationCount,
+    bool IsProcessRunning = false,
+    string StatusHint = "");
 
 /// <summary>
 /// 自动化运行统计快照。由 ElectronAutomationService 在确认次数变化、连接建立、

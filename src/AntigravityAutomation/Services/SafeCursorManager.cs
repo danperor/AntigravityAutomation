@@ -60,7 +60,7 @@ public static class SafeCursorManager
         {
             PInvoke.ShowWindow(h, SHOW_WINDOW_CMD.SW_RESTORE);
         }
-        else
+        else if (!PInvoke.IsWindowVisible(h))
         {
             PInvoke.ShowWindow(h, SHOW_WINDOW_CMD.SW_SHOW);
         }
@@ -229,6 +229,8 @@ public static class SafeCursorManager
 
         try
         {
+            // 合成鼠标点击会被 GetLastInputInfo 计入"用户活动"，注入前打标以做污染补偿
+            UserIdleGuard.MarkSyntheticInput();
             PInvoke.mouse_event(MOUSE_EVENT_FLAGS.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
             Thread.Sleep(20);
             PInvoke.mouse_event(MOUSE_EVENT_FLAGS.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
@@ -246,12 +248,9 @@ public static class SafeCursorManager
     /// </summary>
     public static uint GetLastInputElapsedMilliseconds()
     {
-        var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
-        if (PInvoke.GetLastInputInfo(ref lii))
-        {
-            return (uint)Environment.TickCount - lii.dwTime;
-        }
-        return uint.MaxValue;
+        // 统一委托 UserIdleGuard：API 失败时保守返回 0（视为"用户刚操作"），
+        // 并做合成输入污染补偿，绝不返回 uint.MaxValue 造成静默永久放行。
+        return UserIdleGuard.GetEffectiveIdleMilliseconds();
     }
 
     /// <summary>

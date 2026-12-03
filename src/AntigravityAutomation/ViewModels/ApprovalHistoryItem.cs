@@ -37,11 +37,13 @@ public sealed record ApprovalHistoryItem(
 
         var hasContent = !string.IsNullOrWhiteSpace(record.RequestContent);
         var preview = hasContent ? record.RequestContent : "（未能提取请求正文）";
+        var isManual = string.Equals(record.Source, "manual", StringComparison.OrdinalIgnoreCase);
 
-        // 异常备注：仅在敏感拦截或真正确认失败时给出醒目标记，避免点击已确认时误报"Enter 未送达"
+        // 异常备注：敏感拦截 / 人工手动处理 / 真正确认失败时给出醒目标记，避免点击已确认时误报"Enter 未送达"
         var statusNote = record switch
         {
             { IsBlocked: true } => $"🚫 安全拦截{(string.IsNullOrWhiteSpace(record.BlockReason) ? "" : $": {record.BlockReason}")}",
+            _ when isManual => "👤 人工手动处理",
             { Clicked: false, EnterSent: false } => "确认失败",
             { Clicked: false, EnterSent: true } => "回车兜底",
             _ => string.Empty
@@ -49,6 +51,7 @@ public sealed record ApprovalHistoryItem(
 
         var methodText = (record.Clicked, record.EnterSent) switch
         {
+            _ when isManual => "人工手动处理（批准/拒绝，非本工具操作）",
             (true, true) => "点击 + 回车确认",
             (true, false) => "点击直接确认",
             (false, true) => "回车兜底确认",
@@ -59,6 +62,7 @@ public sealed record ApprovalHistoryItem(
             $"时间：{local:yyyy-MM-dd HH:mm:ss}\n" +
             $"目标：{record.TargetName}\n" +
             $"命中：{record.MatchedText}\n" +
+            $"来源：{(isManual ? "👤 人工手动" : "🤖 工具自动")}\n" +
             (record.IsBlocked
                 ? $"状态：⚠️ 已被敏感高危规则拦截，交由人工处理！(规则: {record.BlockReason})\n"
                 : $"状态：{methodText}\n") +

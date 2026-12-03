@@ -57,6 +57,62 @@ public partial class ClaudeSchedulerWindow : Window
         _viewModel.SetPresetCommand("继续");
     }
 
+    private void CommandItemTextBox_GotFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ScheduledCommandItem item })
+        {
+            _viewModel.ActiveCommandItem = item;
+        }
+    }
+
+    private void ItemDelay2Secs_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ScheduledCommandItem item })
+        {
+            item.SetDelayPreset(0, 0, 2);
+        }
+    }
+
+    private void ItemDelay10Secs_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ScheduledCommandItem item })
+        {
+            item.SetDelayPreset(0, 0, 10);
+        }
+    }
+
+    private void ItemDelay300Secs_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ScheduledCommandItem item })
+        {
+            item.SetDelayPreset(0, 0, 300);
+        }
+    }
+
+    private void ItemDelay30Mins_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ScheduledCommandItem item })
+        {
+            item.SetDelayPreset(0, 30, 0);
+        }
+    }
+
+    private void ItemDelay1Hour_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ScheduledCommandItem item })
+        {
+            item.SetDelayPreset(1, 0, 0);
+        }
+    }
+
+    private void ItemDelay5Hours_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ScheduledCommandItem item })
+        {
+            item.SetDelayPreset(5, 0, 0);
+        }
+    }
+
     private void OpenLogDirButton_Click(object sender, RoutedEventArgs e)
     {
         try

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,8 +26,14 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
     private TerminalProcessInfo? _targetTerminal;
     private DateTime _lastApprovalTime = DateTime.MinValue;
     private static readonly TimeSpan CooldownPeriod = TimeSpan.FromSeconds(2.5);
+    private static readonly TimeSpan FingerprintExpiry = TimeSpan.FromSeconds(12.0);
     private static readonly string[] LineSeparators = ["\r\n", "\r", "\n"];
     private string? _lastApprovedFingerprint;
+    private DateTime _lastApprovedFingerprintTime = DateTime.MinValue;
+
+    // 上一轮轮询中已看到但尚未由本工具完成注入的打断提示指纹。
+    // 用于人工处理判定：提示曾出现、后续轮询发现其已消失且非本工具注入 → 判定为用户手动处理（或代理侧撤销）。
+    private string? _pendingPromptFingerprint;
 
     public bool IsWatching { get; private set; }
     public KimiApprovalOption SelectedOption { get; set; } = KimiApprovalOption.ApproveForSession;
@@ -87,6 +94,8 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
             token = _cts.Token;
             IsWatching = true;
             _lastApprovedFingerprint = null;
+            _lastApprovedFingerprintTime = DateTime.MinValue;
+            _pendingPromptFingerprint = null;
             _watchTask = Task.Run(() => WatchLoopAsync(terminal, taskId, token), token);
         }
 
@@ -126,6 +135,8 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
             _cts = null;
             IsWatching = false;
             _lastApprovedFingerprint = null;
+            _lastApprovedFingerprintTime = DateTime.MinValue;
+            _pendingPromptFingerprint = null;
         }
 
         _loggingService.LogInfo("已停止 Kimi 终端打断监控守护", "Kimi智能审批");
@@ -157,54 +168,65 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
         var optDesc = opt == 2 ? "选项 2 (会话级批准)" : "选项 1 (单次批准)";
         _loggingService.LogInfo($"触发快捷执行 [{optDesc}] -> 目标终端: {target.DisplayText} (自动回切原窗口: {restore})", step);
 
+        var fallbackPids = GetSafeConsoleFallbackPids(target.ProcessId);
+        var beforeText = await TerminalTextExtractor.ExtractTextAsync(
+            target.MainWindowHandle,
+            target.ProcessId,
+            _loggingService,
+            timeoutMs: 3000,
+            fallbackConsolePids: fallbackPids);
+        var wasInterruptedBefore = !string.IsNullOrWhiteSpace(beforeText) && IsKimiInterruptedPrompt(beforeText);
+        var reqContent = !string.IsNullOrWhiteSpace(beforeText)
+            ? ExtractKimiRequestContent(beforeText)
+            : "手动一键执行";
+
         // 阶段 1：首选尝试【后台无打扰静默注入】（零夺焦、零切屏）
         var silentSuccess = await _injectionService.InjectOptionSilentlyAsync(
             target.MainWindowHandle,
             target.ProcessId,
             opt,
-            clearPrefix: false);
+            clearPrefix: false,
+            skipIdleWait: true,
+            targetCli: TargetCliType.KimiCode,
+            consoleBufferVerifier: IsKimiInterruptedPrompt);
 
         bool success = false;
         if (silentSuccess)
         {
             await Task.Delay(400);
-            var verifyText = TerminalTextExtractor.ExtractText(target.MainWindowHandle, target.ProcessId, _loggingService);
-            if (!string.IsNullOrEmpty(verifyText) && !IsKimiInterruptedPrompt(verifyText))
+            var verifyText = await TerminalTextExtractor.ExtractTextAsync(
+                target.MainWindowHandle,
+                target.ProcessId,
+                _loggingService,
+                timeoutMs: 3000,
+                fallbackConsolePids: fallbackPids);
+            bool silentVerified = wasInterruptedBefore
+                ? IsPromptResolved(verifyText, reqContent)
+                : (!string.IsNullOrWhiteSpace(verifyText) && !string.Equals(verifyText, beforeText, StringComparison.Ordinal));
+            if (silentVerified)
             {
                 success = true;
                 _loggingService.LogInfo($"✓ [一键执行-后台静默模式] 成功向终端 (PID: {target.ProcessId}) 注入选项 {opt}，前台焦点毫发未动！", step);
             }
         }
 
-        // 阶段 2：若静默注入未被识别，回退至前台深度避峰安全注入
+        // 阶段 2：若静默注入未被识别，回退至前台安全注入（手动点击跳过空闲避让并启用客户区激活）
         if (!success)
         {
             success = await _injectionService.InjectOptionAsync(
                 target.MainWindowHandle,
                 target.ProcessId,
                 opt,
-                restorePreviousFocus: restore);
+                restorePreviousFocus: restore,
+                clearPrefix: true,
+                skipIdleWait: true);
         }
 
         if (success)
         {
             _lastApprovalTime = DateTime.Now;
-
-            var reqContent = "手动一键执行";
-            try
-            {
-                var extracted = TerminalTextExtractor.ExtractText(target.MainWindowHandle, target.ProcessId, _loggingService);
-                if (!string.IsNullOrWhiteSpace(extracted))
-                {
-                    reqContent = ExtractKimiRequestContent(extracted);
-                }
-            }
-            catch
-            {
-                // 忽略提取异常
-            }
-
             _lastApprovedFingerprint = reqContent;
+            _lastApprovedFingerprintTime = DateTime.Now;
 
             var record = new ApprovalRecord(
                 Timestamp: DateTimeOffset.Now,
@@ -221,10 +243,57 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
         return success;
     }
 
+    private IReadOnlyList<int> GetSafeConsoleFallbackPids(int targetProcessId)
+    {
+        try
+        {
+            var (directPids, crossTreePids) = _terminalFinder.ResolveConsoleTargets(targetProcessId, TargetCliType.KimiCode);
+            var list = new List<int>();
+            foreach (var pid in directPids)
+            {
+                if (pid > 0 && pid != targetProcessId && !list.Contains(pid))
+                {
+                    list.Add(pid);
+                }
+            }
+
+            if (crossTreePids.Count == 1 && !list.Contains(crossTreePids[0]))
+            {
+                list.Add(crossTreePids[0]);
+            }
+
+            return list;
+        }
+        catch
+        {
+            return Array.Empty<int>();
+        }
+    }
+
+    private static bool IsPromptResolved(string? probeText, string originalReqContent)
+    {
+        if (string.IsNullOrWhiteSpace(probeText))
+        {
+            return false;
+        }
+
+        if (!IsKimiInterruptedPrompt(probeText))
+        {
+            return true;
+        }
+
+        var nextReq = ExtractKimiRequestContent(probeText);
+        return !string.Equals(nextReq, originalReqContent, StringComparison.Ordinal);
+    }
+
     private async Task WatchLoopAsync(TerminalProcessInfo target, long taskId, CancellationToken token)
     {
         const string step = "Kimi智能审批";
         int loopCount = 0;
+
+        string? lastFailedPromptFingerprint = null;
+        int consecutiveForegroundFailures = 0;
+        DateTime lastLockWarnTime = DateTime.MinValue;
 
         try
         {
@@ -245,7 +314,15 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
                     continue;
                 }
 
-                var text = TerminalTextExtractor.ExtractText(target.MainWindowHandle, target.ProcessId, _loggingService);
+                var fallbackPids = GetSafeConsoleFallbackPids(target.ProcessId);
+                var text = await TerminalTextExtractor.ExtractTextAsync(
+                    target.MainWindowHandle,
+                    target.ProcessId,
+                    _loggingService,
+                    timeoutMs: TerminalTextExtractor.DefaultExtractTimeoutMs,
+                    cancellationToken: token,
+                    fallbackConsolePids: fallbackPids);
+
                 if (string.IsNullOrEmpty(text))
                 {
                     if (loopCount % 15 == 0)
@@ -261,12 +338,33 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
                 {
                     var reqContent = ExtractKimiRequestContent(text);
 
-                    // 防重复审批机制：如果当前打断内容的指纹与上一次已批准的指纹完全一致，严禁重复注入！
+                    // 防重复审批机制（带有效期上限，彻底杜绝同一提示未消掉时的永久静默死锁）
                     if (!string.IsNullOrWhiteSpace(_lastApprovedFingerprint) &&
                         string.Equals(_lastApprovedFingerprint, reqContent, StringComparison.Ordinal))
                     {
-                        continue;
+                        var fpElapsed = DateTime.Now - _lastApprovedFingerprintTime;
+                        if (fpElapsed < FingerprintExpiry)
+                        {
+                            if (loopCount % 5 == 0)
+                            {
+                                _loggingService.LogInfo(
+                                    $"[Kimi守护心跳] 阻断指纹与上次已审批内容一致，等待终端刷新中 ({fpElapsed.TotalSeconds:F1}s/{FingerprintExpiry.TotalSeconds:F0}s)...",
+                                    step);
+                            }
+                            continue;
+                        }
+
+                        _loggingService.LogWarning(
+                            $"[Kimi智能审批] ⚠️ 同一打断提示在已审批 {fpElapsed.TotalSeconds:F0}s 后仍在屏幕（超过 {FingerprintExpiry.TotalSeconds:F0}s 有效期），自动清除指纹并启用点击客户区重试！",
+                            step);
+                        _lastApprovedFingerprint = null;
+                        _lastApprovedFingerprintTime = DateTime.MinValue;
+                        lastFailedPromptFingerprint = reqContent;
+                        consecutiveForegroundFailures = Math.Max(1, consecutiveForegroundFailures);
                     }
+
+                    // 记录"已看到、待处理"的提示指纹：若后续轮询发现提示消失且非本工具注入，则判定为人工手动处理
+                    _pendingPromptFingerprint = reqContent;
 
                     var opt = (int)SelectedOption;
                     var optDesc = opt == 2 ? "选项 2: Approve for this session" : "选项 1: Approve once";
@@ -281,13 +379,16 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
                     string approvalMode = "Zero Focus Stealing (后台无打扰静默)";
 
                     // ─────────────────────────────────────────────────────────────
-                    // 最佳实践 1：后台无打扰静默注入（首选，零夺焦、零切屏、零闪烁）
+                    // 最佳实践 1：后台无打扰静默注入（首选，零夺焦、零切屏、锁屏兼容）
                     // ─────────────────────────────────────────────────────────────
                     var silentSuccess = await _injectionService.InjectOptionSilentlyAsync(
                         target.MainWindowHandle,
                         target.ProcessId,
                         opt,
-                        clearPrefix: false);
+                        clearPrefix: false,
+                        skipIdleWait: false,
+                        targetCli: TargetCliType.KimiCode,
+                        consoleBufferVerifier: IsKimiInterruptedPrompt);
 
                     if (silentSuccess)
                     {
@@ -295,8 +396,15 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
                         await Task.Delay(500, token);
 
                         // 轻量闭环探测：检查打断提示是否已被成功响应并解除
-                        var probeText = TerminalTextExtractor.ExtractText(target.MainWindowHandle, target.ProcessId, _loggingService);
-                        if (!string.IsNullOrEmpty(probeText) && !IsKimiInterruptedPrompt(probeText))
+                        var probeText = await TerminalTextExtractor.ExtractTextAsync(
+                            target.MainWindowHandle,
+                            target.ProcessId,
+                            _loggingService,
+                            timeoutMs: TerminalTextExtractor.DefaultExtractTimeoutMs,
+                            cancellationToken: token,
+                            fallbackConsolePids: fallbackPids);
+
+                        if (IsPromptResolved(probeText, reqContent))
                         {
                             approved = true;
                             _loggingService.LogInfo($"✓ [Zero Focus Stealing 成功] 目标终端已在后台静默完成审批并开始执行，前台用户工作窗口焦点全程保持未变！", step);
@@ -308,11 +416,21 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
                                 target.MainWindowHandle,
                                 target.ProcessId,
                                 opt,
-                                clearPrefix: true);
+                                clearPrefix: true,
+                                skipIdleWait: true,
+                                targetCli: TargetCliType.KimiCode,
+                                consoleBufferVerifier: IsKimiInterruptedPrompt);
                             await Task.Delay(600, token);
 
-                            var retryProbe = TerminalTextExtractor.ExtractText(target.MainWindowHandle, target.ProcessId, _loggingService);
-                            if (!string.IsNullOrEmpty(retryProbe) && !IsKimiInterruptedPrompt(retryProbe))
+                            var retryProbe = await TerminalTextExtractor.ExtractTextAsync(
+                                target.MainWindowHandle,
+                                target.ProcessId,
+                                _loggingService,
+                                timeoutMs: TerminalTextExtractor.DefaultExtractTimeoutMs,
+                                cancellationToken: token,
+                                fallbackConsolePids: fallbackPids);
+
+                            if (IsPromptResolved(retryProbe, reqContent))
                             {
                                 approved = true;
                                 _loggingService.LogInfo($"✓ [Zero Focus Stealing 成功] 经前缀退格清理后，后台静默审批成功！", step);
@@ -321,28 +439,85 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
                     }
 
                     // ─────────────────────────────────────────────────────────────
-                    // 最佳实践 2：人性化深度避峰协议（若后台静默未生效，安全回退前台兜底）
+                    // 最佳实践 2：前台深度避峰兜底（单次避峰 + 500ms 闭环校验 + 失败客户区点击重试）
                     // ─────────────────────────────────────────────────────────────
                     if (!approved)
                     {
+                        if (_injectionService.IsWorkstationLocked(out var lockReason))
+                        {
+                            if (DateTime.Now - lastLockWarnTime >= TimeSpan.FromSeconds(15))
+                            {
+                                lastLockWarnTime = DateTime.Now;
+                                _loggingService.LogWarning(
+                                    $"[Kimi智能审批] 🔒 系统处于锁屏状态 ({lockReason})，后台静默通道暂未解除打断且前台注入受系统锁屏限制；保持指纹未锁定，继续后台轮询并等待解锁自动续接...",
+                                    step);
+                                StatusChanged?.Invoke(this, $"锁屏等待中：已尝试后台静默通道，解锁后将自动续接 ({DateTime.Now:HH:mm:ss})");
+                            }
+
+                            await Task.Delay(5000, token);
+                            continue;
+                        }
+
+                        bool useClearPrefixAndClick = consecutiveForegroundFailures > 0 &&
+                            string.Equals(lastFailedPromptFingerprint, reqContent, StringComparison.Ordinal);
+
                         _loggingService.LogWarning(
-                            $"[Kimi智能审批] ⚠️ 后台静默注入未被终端接收，即将回退至【前台深度避峰安全模式】(用户键鼠闲置 >=2.5秒且无IME选词时才安全切入)...",
+                            useClearPrefixAndClick
+                                ? $"[Kimi智能审批] ⚠️ 后台静默注入未被终端接收，回退至【前台深度避峰重试模式】(点击终端客户区 + 前缀退格清理，第 {consecutiveForegroundFailures + 1} 次)..."
+                                : $"[Kimi智能审批] ⚠️ 后台静默注入未被终端接收，即将回退至【前台深度避峰安全模式】(单次等待键鼠闲置 >=2.5秒且无IME选词时安全切入)...",
                             step);
 
-                        // 深度避峰挂起等待：彻底废除 1.2 秒硬超时！只要用户在敲字或输入法选词，无限期避让挂起！
-                        await _injectionService.WaitForHumanCentricIdleAsync(target.MainWindowHandle, idleThresholdMs: 2500, cancellationToken: token);
-
-                        var foregroundSuccess = await _injectionService.InjectOptionAsync(
+                        // 注意：不再在调用前重复调用 WaitForHumanCentricIdleAsync，避免双重 4 秒等待
+                        var foregroundDispatched = await _injectionService.InjectOptionAsync(
                             target.MainWindowHandle,
                             target.ProcessId,
                             opt,
-                            restorePreviousFocus: RestorePreviousFocus);
+                            restorePreviousFocus: RestorePreviousFocus,
+                            clearPrefix: useClearPrefixAndClick,
+                            skipIdleWait: false,
+                            cancellationToken: token);
 
-                        if (foregroundSuccess)
+                        if (foregroundDispatched)
                         {
-                            approved = true;
-                            approvalMode = "Human-Centric Guard (前台深度避峰)";
-                            _loggingService.LogInfo($"✓ [前台深度避峰成功] 已安全完成前台审批，并瞬间切回原工作窗口！", step);
+                            await Task.Delay(500, token);
+                            var fgProbe = await TerminalTextExtractor.ExtractTextAsync(
+                                target.MainWindowHandle,
+                                target.ProcessId,
+                                _loggingService,
+                                timeoutMs: TerminalTextExtractor.DefaultExtractTimeoutMs,
+                                cancellationToken: token,
+                                fallbackConsolePids: fallbackPids);
+
+                            if (string.IsNullOrWhiteSpace(fgProbe))
+                            {
+                                await Task.Delay(300, token);
+                                fgProbe = await TerminalTextExtractor.ExtractTextAsync(
+                                    target.MainWindowHandle,
+                                    target.ProcessId,
+                                    _loggingService,
+                                    timeoutMs: TerminalTextExtractor.DefaultExtractTimeoutMs,
+                                    cancellationToken: token,
+                                    fallbackConsolePids: fallbackPids);
+                            }
+
+                            if (IsPromptResolved(fgProbe, reqContent))
+                            {
+                                approved = true;
+                                approvalMode = useClearPrefixAndClick
+                                    ? "Human-Centric Guard (前台深度避峰·客户区激活重试)"
+                                    : "Human-Centric Guard (前台深度避峰)";
+                                _loggingService.LogInfo($"✓ [前台深度避峰闭环成功] 已确认 Kimi 打断已解除并继续执行！", step);
+                            }
+                            else
+                            {
+                                consecutiveForegroundFailures = string.Equals(lastFailedPromptFingerprint, reqContent, StringComparison.Ordinal)
+                                    ? consecutiveForegroundFailures + 1
+                                    : 1;
+                                lastFailedPromptFingerprint = reqContent;
+                                _loggingService.LogWarning(
+                                    $"[Kimi智能审批] ⚠️ 前台按键已发送，但 500ms 闭环重读显示原打断提示仍在屏幕（连续未生效第 {consecutiveForegroundFailures} 次），不置 approved/不锁定指纹，下一轮将启用点击客户区 + 退格清理重试！",
+                                    step);
+                            }
                         }
                     }
 
@@ -350,6 +525,10 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
                     {
                         _lastApprovalTime = DateTime.Now;
                         _lastApprovedFingerprint = reqContent;
+                        _lastApprovedFingerprintTime = DateTime.Now;
+                        _pendingPromptFingerprint = null;
+                        lastFailedPromptFingerprint = null;
+                        consecutiveForegroundFailures = 0;
                         OptionApproved?.Invoke(this, opt);
                         StatusChanged?.Invoke(this, $"已自动执行 {optDesc} [{approvalMode}] ({DateTime.Now:HH:mm:ss})");
 
@@ -367,10 +546,13 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
                     }
                     else
                     {
+                        int retryDelayMs = consecutiveForegroundFailures >= 3
+                            ? Math.Min(5000, consecutiveForegroundFailures * 1200)
+                            : 800;
                         _loggingService.LogWarning(
-                            $"[Kimi智能审批] ⚠️ 本轮审批未能完成 (静默未响应且前台被防御机制拦截)，将在下一次守护轮询中重新尝试...",
+                            $"[Kimi智能审批] ⚠️ 本轮审批尚未确认生效，将在 {retryDelayMs}ms 后的下一轮守护轮询中重新尝试...",
                             step);
-                        await Task.Delay(600, token);
+                        await Task.Delay(retryDelayMs, token);
                         continue;
                     }
 
@@ -379,11 +561,45 @@ public sealed class KimiTerminalWatcherService : IKimiTerminalWatcherService, ID
                 }
                 else
                 {
+                    // 人工处理判定：此前已看到待处理提示、本轮发现提示已消失且并非本工具注入所致
+                    // → 判定为用户在终端里手动批准/拒绝（或代理侧撤销），记入审计以便与自动批准区分。
+                    if (_pendingPromptFingerprint != null)
+                    {
+                        var manualContent = _pendingPromptFingerprint;
+                        _pendingPromptFingerprint = null;
+
+                        _loggingService.LogInfo(
+                            "👤 [人工处理] 此前检测到的 Kimi 打断提示已消失且非本工具注入，" +
+                            "判定为用户手动处理（批准/拒绝）或代理侧撤销，已记入审计。",
+                            step);
+
+                        var manualRecord = new ApprovalRecord(
+                            Timestamp: DateTimeOffset.Now,
+                            TargetName: $"Kimi CLI ({target.DisplayText})",
+                            MatchedText: "（打断提示已消失）",
+                            RequestContent: manualContent,
+                            Clicked: false,
+                            EnterSent: false,
+                            IsBlocked: false,
+                            Source: "manual");
+                        _auditService.Append(manualRecord);
+                        ApprovalRecorded?.Invoke(this, manualRecord);
+
+                        StatusChanged?.Invoke(this, "检测到人工手动处理审批");
+                    }
+
                     // 当离开打断提示界面时（如命令已开始运行或已回到正常聊天输入框），清空指纹缓存
                     // 确保后续同一个命令重新执行时能被正常审批
                     if (_lastApprovedFingerprint != null)
                     {
                         _lastApprovedFingerprint = null;
+                        _lastApprovedFingerprintTime = DateTime.MinValue;
+                    }
+
+                    if (lastFailedPromptFingerprint != null || consecutiveForegroundFailures > 0)
+                    {
+                        lastFailedPromptFingerprint = null;
+                        consecutiveForegroundFailures = 0;
                     }
 
                     if (loopCount % 15 == 0)

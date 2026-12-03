@@ -41,14 +41,28 @@ public sealed class AppTargetProfile
     public bool Enabled { get; set; } = true;
 
     /// <summary>
-    /// 以调试模式重启该目标时使用的 CDP 端口号（默认 9333）。
-    /// 仅用于"调试重启"功能；监控流程始终从 DevToolsActivePort 文件读取实际端口，
-    /// 不依赖此值。
+    /// 以调试模式重启该目标时使用的 CDP 端口号（Antigravity 默认 9222，Antigravity IDE 默认 9333）。
+    /// 仅用于"调试重启"功能；监控流程支持从 DevToolsActivePort、命令行及运行中进程监听端口多通道自动发现，
+    /// 不依赖此固定值。
     /// </summary>
-    public int DebugPort { get; set; } = 9333;
+    public int DebugPort { get; set; } = 9222;
 
     /// <summary>
-    /// 创建内置默认监控目标列表：Antigravity 与 Antigravity IDE 双目标均启用。
+    /// 按目标名称返回内置默认调试端口（避免 Antigravity 与 Antigravity IDE 共用同一端口冲突）。
+    /// </summary>
+    public static int GetDefaultDebugPort(string? targetName)
+    {
+        if (!string.IsNullOrWhiteSpace(targetName) &&
+            targetName.Contains("IDE", StringComparison.OrdinalIgnoreCase))
+        {
+            return 9333;
+        }
+
+        return 9222;
+    }
+
+    /// <summary>
+    /// 创建内置默认监控目标列表：Antigravity（端口 9222）与 Antigravity IDE（端口 9333）双目标均启用。
     /// 配置文件缺失 Targets 节点时回退使用此默认值。
     /// </summary>
     /// <returns>默认监控目标列表（每次调用返回新实例，调用方可自由修改）。</returns>
@@ -61,14 +75,16 @@ public sealed class AppTargetProfile
                 Name = "Antigravity",
                 ExePath = @"C:\Users\peng\AppData\Local\Programs\antigravity\Antigravity.exe",
                 UserDataDirectoryName = "Antigravity",
-                Enabled = true
+                Enabled = true,
+                DebugPort = 9222
             },
             new AppTargetProfile
             {
                 Name = "Antigravity IDE",
                 ExePath = @"C:\Users\peng\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
                 UserDataDirectoryName = "Antigravity IDE",
-                Enabled = true
+                Enabled = true,
+                DebugPort = 9333
             }
         };
     }

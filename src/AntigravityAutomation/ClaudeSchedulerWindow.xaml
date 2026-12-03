@@ -6,6 +6,7 @@
         xmlns:vm="clr-namespace:AntigravityAutomation.ViewModels"
         mc:Ignorable="d"
         Title="CLI 终端调度与智能审批 (Claude / Kimi Code)"
+        Icon="/Assets/app.ico"
         Height="680" Width="600"
         MinHeight="580" MinWidth="540"
         WindowStartupLocation="CenterOwner"
@@ -774,6 +775,197 @@
                     </StackPanel>
                 </Border>
 
+                <!-- 1.6 Claude Code 终端阻断智能监控与自动审批卡片 (当选择 Claude 时呈现，无论定时中均完全可用！) -->
+                <Border Style="{StaticResource SectionCardStyle}"
+                        BorderBrush="#10B981" BorderThickness="1.2"
+                        Visibility="{Binding IsClaudeTarget, Converter={StaticResource BoolToVis}}">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="🛡️ Claude Code 终端阻断自动监控与审批"
+                                           FontWeight="Bold" FontSize="13.5" Foreground="#34D399" />
+                                <TextBlock Text="全自动侦测阻断：检测到文件修改确认 (Do you want to make this edit...) 或执行授权 (Do you want to proceed?) 时，后台静默选择 1 (Yes) 并发送回车，持续守护运行"
+                                           FontSize="11" Foreground="{StaticResource MutedTextBrush}" Margin="0,3,0,0" />
+                            </StackPanel>
+                            <!-- 监控守护状态微胶囊 -->
+                            <Border Grid.Column="1" CornerRadius="10" Padding="10,3" VerticalAlignment="Center">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Background" Value="#252538" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsClaudeWatching}" Value="True">
+                                                <Setter Property="Background" Value="#065F46" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <TextBlock FontSize="11" FontWeight="SemiBold">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Text" Value="⚪ 守护已暂停" />
+                                            <Setter Property="Foreground" Value="#9CA3AF" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsClaudeWatching}" Value="True">
+                                                    <Setter Property="Text" Value="🟢 自动守护中 (实时扫描)" />
+                                                    <Setter Property="Foreground" Value="#6EE7B7" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Border>
+                        </Grid>
+
+                        <!-- 执行策略与阻断说明 -->
+                        <Border Background="#1A1A28" CornerRadius="6" Padding="10,8" Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="阻断处理策略："
+                                           FontSize="11.5" FontWeight="SemiBold" Foreground="#E2E8F0" Margin="0,0,0,4" />
+                                <TextBlock Text="★ 自动选中 选项 1: Yes 并发送回车确认，解除文件编辑、命令执行或工具授权阻断"
+                                           FontWeight="SemiBold" Foreground="#FFFFFF" />
+                                <TextBlock Text="★ 执行前自动抓取当前阻断时需要执行的命令/警告上下文，记入审计日志 approvals.jsonl"
+                                           FontSize="11" Foreground="#9CA3AF" Margin="0,2,0,4" />
+
+                                <TextBlock Text="最近拦截/待执行命令："
+                                           FontSize="11" Foreground="#6EE7B7" Margin="0,4,0,2" />
+                                <Border Background="#14141F" CornerRadius="4" Padding="6,4">
+                                    <TextBlock Text="{Binding LastClaudeInterceptedCommand}"
+                                               FontSize="11" Foreground="#D1D5DB" FontFamily="Consolas, Cascadia Code, Courier New"
+                                               TextWrapping="Wrap" MaxHeight="60" />
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Claude 自动守护总开关主按钮 -->
+                        <Grid Margin="0,4,0,10">
+                            <!-- 未启动时显示：绿色大按钮 -->
+                            <Button Content="🟢 启动 Claude 自动审批守护 (转入后台运行)"
+                                    Command="{Binding ToggleClaudeWatchingCommand}"
+                                    Visibility="{Binding IsClaudeNotWatching, Converter={StaticResource BoolToVis}}"
+                                    Height="38" Background="#059669" Foreground="#FFFFFF"
+                                    FontWeight="Bold" FontSize="13" BorderThickness="0" Cursor="Hand"
+                                    ToolTip="点击立即在后台启动对所选 Claude Code 终端的实时监控，遇到阻断自动选择 1. Yes 并发送回车">
+                                <Button.Template>
+                                    <ControlTemplate TargetType="Button">
+                                        <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6">
+                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="b" Property="Background" Value="#10B981" />
+                                            </Trigger>
+                                            <Trigger Property="IsEnabled" Value="False">
+                                                <Setter TargetName="b" Property="Background" Value="#2D2D42" />
+                                                <Setter TargetName="b" Property="Opacity" Value="0.45" />
+                                                <Setter Property="Foreground" Value="#6B7280" />
+                                                <Setter Property="Cursor" Value="Arrow" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Button.Template>
+                            </Button>
+
+                            <!-- 开启中时显示：红色停止大按钮 -->
+                            <Button Content="⏹️ 停止 Claude 自动审批守护"
+                                    Command="{Binding ToggleClaudeWatchingCommand}"
+                                    Visibility="{Binding IsClaudeWatching, Converter={StaticResource BoolToVis}}"
+                                    Height="38" Background="#DC2626" Foreground="#FFFFFF"
+                                    FontWeight="Bold" FontSize="13" BorderThickness="0" Cursor="Hand"
+                                    ToolTip="点击立即停止对 Claude Code 终端的阻断监控">
+                                <Button.Template>
+                                    <ControlTemplate TargetType="Button">
+                                        <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6">
+                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="b" Property="Background" Value="#EF4444" />
+                                            </Trigger>
+                                            <Trigger Property="IsEnabled" Value="False">
+                                                <Setter TargetName="b" Property="Background" Value="#2D2D42" />
+                                                <Setter TargetName="b" Property="Opacity" Value="0.45" />
+                                                <Setter Property="Foreground" Value="#6B7280" />
+                                                <Setter Property="Cursor" Value="Arrow" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Button.Template>
+                            </Button>
+                        </Grid>
+
+                        <!-- 自动守护与快捷键 -->
+                        <CheckBox IsChecked="{Binding EnableClaudeAutoWatch}"
+                                  Content="开启后台自动监控守护 (检测文件编辑/命令执行确认并自动选 1. Yes)"
+                                  Margin="0,0,0,4" FontWeight="SemiBold" />
+                        <TextBlock Text="★ 核心推荐：开启后进入无人值守状态，遇到阻断自动提取命令、记录审计并确认，无需点击任何按钮！"
+                                   FontSize="11" Foreground="#34D399" Margin="24,0,0,8" />
+
+                        <CheckBox IsChecked="{Binding RestorePreviousFocus}"
+                                  Content="前台回退时自动恢复原工作窗口焦点 (继续您当前正在进行的工作，零打扰)"
+                                  Margin="0,0,0,6" FontWeight="SemiBold"
+                                  ToolTip="若静默注入未被识别而回退前台时，在输入选项后瞬间将键盘焦点原路切回您原先正在使用的代码编辑器或浏览器" />
+
+                        <!-- 思考停滞/假死自动唤醒 (Stall Auto-Rescue) -->
+                        <Border Background="#1A1A28" CornerRadius="6" Padding="10,8" Margin="0,2,0,8">
+                            <StackPanel>
+                                <CheckBox IsChecked="{Binding EnableClaudeStallWakeup}"
+                                          Content="开启思考停滞/假死自动回车唤醒 (Stall Auto-Rescue)"
+                                          Margin="0,0,0,3" FontWeight="SemiBold"
+                                          ToolTip="当 Claude 处于思考状态 (* Mustering/Thinking...) 但计时器停滞超时（如授权提示未正常显现或控制台挂起），后台自动发送回车唤醒脱困" />
+                                <TextBlock Text="★ 解决偶发终端界面不显示选项但时间卡住假死的问题；并已自动关闭 QuickEdit 模式防止鼠标误点暂停"
+                                           FontSize="11" Foreground="#34D399" Margin="24,0,0,6" />
+
+                                <Grid Margin="24,0,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="停滞判定超时：" VerticalAlignment="Center" FontSize="11.5" Foreground="#D1D5DB" />
+                                    <TextBox Grid.Column="1" Text="{Binding ClaudeStallTimeoutSeconds, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                             Style="{StaticResource NumberTextBoxStyle}" Width="45" Height="26" Margin="6,0,6,0"
+                                             VerticalAlignment="Center" ToolTip="判定思考状态停滞不动的超时秒数 (5~120 秒，默认 15 秒)" />
+                                    <TextBlock Grid.Column="2" Text="秒 (推荐 10~20 秒，超时且时间未跳动时自动发送回车)" VerticalAlignment="Center" FontSize="11" Foreground="#9CA3AF" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="#161622" CornerRadius="4" Padding="8,5" Margin="0,0,0,10">
+                            <TextBlock Text="⌨️ 全局热键: Ctrl + Alt + A (在任何工作窗口中盲按，均可立即唤醒终端审批并切回)"
+                                       FontSize="11" Foreground="#93C5FD" />
+                        </Border>
+
+                        <!-- 手动应急/调试按钮行 -->
+                        <TextBlock Text="▼ 手动应急执行 (开启上方自动守护后无需点击，仅供调试或即时手动审批)："
+                                   FontSize="11" Foreground="#9CA3AF" Margin="2,0,0,6" />
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="8" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <Button Grid.Column="0" Content="⚡ 手动应急批准: 选项 1 (Yes)"
+                                    Command="{Binding QuickApproveClaudeYesCommand}"
+                                    Height="32"
+                                    Background="#047857" Foreground="#FFFFFF" FontWeight="SemiBold" FontSize="11"
+                                    BorderThickness="0" Cursor="Hand"
+                                    ToolTip="【手动应急】立即向目标终端窗口输入 1 并按回车确认" />
+
+                            <Button Grid.Column="2" Content="↵ 手动回车唤醒 (Enter)"
+                                    Command="{Binding SendClaudeEnterWakeupCommand}"
+                                    Height="32"
+                                    Background="#1E40AF" Foreground="#FFFFFF" FontWeight="SemiBold" FontSize="11"
+                                    BorderThickness="0" Cursor="Hand"
+                                    ToolTip="【手动唤醒】后台静默向目标终端发送回车 (Enter)，唤醒卡住或暂停的 Claude Code 执行" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
                 <!-- 2. 定时方式配置 (仅在定时未运行前可编辑) -->
                 <Border Style="{StaticResource SectionCardStyle}" IsEnabled="{Binding IsNotRunning}">
                     <StackPanel>
@@ -839,22 +1031,153 @@
                 <!-- 3. 发送指令与执行选项 (仅在定时未运行前可编辑) -->
                 <Border Style="{StaticResource SectionCardStyle}" Margin="0,0,0,4" IsEnabled="{Binding IsNotRunning}">
                     <StackPanel>
-                        <TextBlock Text="3. 注入指令内容"
-                                   FontWeight="SemiBold" FontSize="13" Foreground="#FFFFFF" Margin="0,0,0,8" />
-                        <TextBox Text="{Binding CommandText, UpdateSourceTrigger=PropertyChanged}"
-                                 Height="36" VerticalContentAlignment="Center" Margin="0,0,0,6"
-                                 ToolTip="到达定时时间后将自动输入到目标终端中的指令内容" />
+                        <!-- 标题行与多阶段续接指令控制 -->
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="3. 注入指令内容"
+                                           FontWeight="SemiBold" FontSize="13" Foreground="#FFFFFF"
+                                           VerticalAlignment="Center" />
+                                <TextBlock Text=" (支持多条独立间隔与 5 小时无限续接)"
+                                           FontSize="11" Foreground="{StaticResource MutedTextBrush}"
+                                           VerticalAlignment="Center" Margin="4,0,0,0" />
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button Content="➕ 添加后续指令"
+                                        Command="{Binding AddCommandItemCommand}"
+                                        Style="{StaticResource SmallBtnStyle}"
+                                        Height="26" Padding="9,2" FontSize="11.5"
+                                        Background="#1E3A8A" BorderBrush="#3B82F6" Foreground="#FFFFFF"
+                                        ToolTip="添加一条后续指令：可自由设置距上一条指令执行完后的等待间隔（如 300 秒、2 秒或 5 小时）" />
+                                <Button Content="🔄 +续5小时额度"
+                                        Command="{Binding AddQuotaRenewalCommandItemCommand}"
+                                        Style="{StaticResource SmallBtnStyle}"
+                                        Height="26" Padding="9,2" FontSize="11.5" Margin="6,0,0,0"
+                                        Background="#065F46" BorderBrush="#10B981" Foreground="#FFFFFF"
+                                        ToolTip="一键追加一条间隔 5 小时、注入“继续”的下一轮额度续接指令（可连续点击叠加多轮 5 小时周期）" />
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- 动态多阶段指令输入列表 -->
+                        <ItemsControl ItemsSource="{Binding CommandItems}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Background="#1B1B2A"
+                                            BorderBrush="#323248"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="8,7"
+                                            Margin="0,0,0,7">
+                                        <StackPanel>
+                                            <!-- 仅对第 2..N 条后续指令显示：距上一条指令完成后的独立等待间隔配置 (时/分/秒 + 快捷胶囊) -->
+                                            <StackPanel Visibility="{Binding IsFollowUpCommand, Converter={StaticResource BoolToVis}}"
+                                                        Margin="0,0,0,6">
+                                                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,4">
+                                                    <TextBlock Text="{Binding DelayPrefixLabel}"
+                                                               FontSize="11.5" FontWeight="SemiBold"
+                                                               Foreground="#60A5FA" VerticalAlignment="Center"
+                                                               Margin="0,0,4,0" />
+                                                    <TextBox Style="{StaticResource NumberTextBoxStyle}"
+                                                             Width="42" Height="25" FontSize="12"
+                                                             Text="{Binding DelayHoursText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                             ToolTip="距上一条指令执行完成后的等待小时数（如填 5 表示间隔 5 小时续下一轮额度）" />
+                                                    <TextBlock Text=" 时 " VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource MutedTextBrush}" />
+                                                    <TextBox Style="{StaticResource NumberTextBoxStyle}"
+                                                             Width="42" Height="25" FontSize="12"
+                                                             Text="{Binding DelayMinutesText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                             ToolTip="距上一条指令执行完成后的等待分钟数" />
+                                                    <TextBlock Text=" 分 " VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource MutedTextBrush}" />
+                                                    <TextBox Style="{StaticResource NumberTextBoxStyle}"
+                                                             Width="50" Height="25" FontSize="12"
+                                                             Text="{Binding DelaySecondsText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                             ToolTip="距上一条指令执行完成后的等待秒数（可直接输入如 300 秒、10 秒或 2 秒）" />
+                                                    <TextBlock Text=" 秒 " VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource MutedTextBrush}" />
+                                                    <TextBlock Text="{Binding DelaySummaryText}"
+                                                               VerticalAlignment="Center" FontSize="11" FontWeight="SemiBold"
+                                                               Foreground="#34D399" Margin="4,0,0,0" />
+                                                </WrapPanel>
+
+                                                <!-- 单条后续指令专属间隔快捷预设胶囊 -->
+                                                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="2,0,0,2">
+                                                    <TextBlock Text="间隔预设：" FontSize="10.5" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center" Margin="0,0,2,0" />
+                                                    <Button Content="2秒 (紧接)" Style="{StaticResource PresetChipStyle}" Height="21" FontSize="10.5" Padding="7,1" Click="ItemDelay2Secs_Click" />
+                                                    <Button Content="10秒" Style="{StaticResource PresetChipStyle}" Height="21" FontSize="10.5" Padding="7,1" Click="ItemDelay10Secs_Click" />
+                                                    <Button Content="300秒 (5分钟)" Style="{StaticResource PresetChipStyle}" Height="21" FontSize="10.5" Padding="7,1" Click="ItemDelay300Secs_Click" />
+                                                    <Button Content="30分钟" Style="{StaticResource PresetChipStyle}" Height="21" FontSize="10.5" Padding="7,1" Click="ItemDelay30Mins_Click" />
+                                                    <Button Content="1小时" Style="{StaticResource PresetChipStyle}" Height="21" FontSize="10.5" Padding="7,1" Click="ItemDelay1Hour_Click" />
+                                                    <Button Content="5小时 (续下一轮额度)" Style="{StaticResource PresetChipStyle}" Height="21" FontSize="10.5" Padding="8,1" Click="ItemDelay5Hours_Click" />
+                                                </WrapPanel>
+                                            </StackPanel>
+
+                                            <!-- 指令内容输入行 -->
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+
+                                                <Border Grid.Column="0"
+                                                        Background="#141420"
+                                                        BorderBrush="#38384E"
+                                                        BorderThickness="1"
+                                                        CornerRadius="5"
+                                                        Padding="8,0"
+                                                        Height="34"
+                                                        Margin="0,0,6,0"
+                                                        Visibility="{Binding DataContext.HasMultipleCommands, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource BoolToVis}}">
+                                                    <TextBlock Text="{Binding SequenceLabel}"
+                                                               VerticalAlignment="Center"
+                                                               FontSize="11.5"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="#93C5FD" />
+                                                </Border>
+
+                                                <TextBox Grid.Column="1"
+                                                         Text="{Binding Text, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                         Height="34"
+                                                         VerticalContentAlignment="Center"
+                                                         GotFocus="CommandItemTextBox_GotFocus"
+                                                         ToolTip="{Binding PlaceholderHint}" />
+
+                                                <Button Grid.Column="2"
+                                                        Content="✕"
+                                                        Command="{Binding DataContext.RemoveCommandItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                        CommandParameter="{Binding}"
+                                                        Visibility="{Binding CanRemove, Converter={StaticResource BoolToVis}}"
+                                                        Style="{StaticResource SmallBtnStyle}"
+                                                        Width="30" Height="34" Padding="0" Margin="6,0,0,0"
+                                                        Foreground="#F87171"
+                                                        ToolTip="移除此条指令阶段" />
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+
+                        <!-- 多阶段链式执行计划动态预览提示 (基于 Quartz.NET) -->
+                        <Border Background="#162032" BorderBrush="#1E3A8A" BorderThickness="1"
+                                CornerRadius="5" Padding="9,6" Margin="0,0,0,8"
+                                Visibility="{Binding HasMultipleCommands, Converter={StaticResource BoolToVis}}">
+                            <TextBlock Text="{Binding MultiCommandHintText}"
+                                       FontSize="11" Foreground="#93C5FD" TextWrapping="Wrap" LineHeight="17" />
+                        </Border>
 
                         <!-- 常用指令快捷预设 -->
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
-                            <TextBlock Text="指令快捷预设：" FontSize="11" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center" />
+                            <TextBlock Text="指令内容预设 (填入当前选中行)：" FontSize="11" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center" />
                             <Button Content="选项 2 (会话批准)" Style="{StaticResource PresetChipStyle}" Click="PresetKimiSession_Click" />
                             <Button Content="选项 1 (单次批准)" Style="{StaticResource PresetChipStyle}" Click="PresetKimiOnce_Click" />
                             <Button Content="继续 (额度恢复)" Style="{StaticResource PresetChipStyle}" Click="PresetContinue_Click" />
                         </StackPanel>
 
                         <CheckBox IsChecked="{Binding AutoPressEnter}"
-                                  Content="发送完成后自动按回车键 (Enter) 提交"
+                                  Content="每条指令发送完成后自动按回车键 (Enter) 提交"
                                   Margin="0,0,0,8" />
 
                         <CheckBox IsChecked="{Binding MinimizeToTray}"

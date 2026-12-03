@@ -24,9 +24,19 @@ public interface IClaudeSchedulerService
     TimeSpan RemainingTime { get; }
 
     /// <summary>
-    /// 目标触发绝对时间。
+    /// 目标触发绝对时间（当前等待阶段的触发时间）。
     /// </summary>
     DateTime TargetTime { get; }
+
+    /// <summary>
+    /// 当前正在等待或执行的指令阶段序号（从 1 开始）。
+    /// </summary>
+    int CurrentStageIndex { get; }
+
+    /// <summary>
+    /// 本次任务总指令阶段数。
+    /// </summary>
+    int TotalStagesCount { get; }
 
     /// <summary>
     /// 倒计时每秒触发事件（用于 UI 和系统托盘刷新）。

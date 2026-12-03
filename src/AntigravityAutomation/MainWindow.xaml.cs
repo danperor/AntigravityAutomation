@@ -28,7 +28,11 @@ public partial class MainWindow : Window
     private readonly IClaudeSchedulerService? _claudeSchedulerService;
     private readonly IGlobalHotkeyService? _globalHotkeyService;
     private readonly IKimiTerminalWatcherService? _kimiTerminalWatcherService;
+    private readonly IClaudeCodeWatcherService? _claudeCodeWatcherService;
+    private readonly CodeBuddyMonitorViewModel? _codeBuddyMonitorViewModel;
+    private readonly ICodeBuddyMonitorService? _codeBuddyMonitorService;
     private ClaudeSchedulerWindow? _claudeWindow;
+    private CodeBuddyMonitorWindow? _codeBuddyWindow;
 
     /// <summary>
     /// 无参构造函数。供 XAML 设计器与单元测试使用；运行时优先使用带 ViewModel 的构造函数。
@@ -55,13 +59,19 @@ public partial class MainWindow : Window
         ClaudeSchedulerViewModel claudeSchedulerViewModel,
         IClaudeSchedulerService claudeSchedulerService,
         IGlobalHotkeyService globalHotkeyService,
-        IKimiTerminalWatcherService kimiTerminalWatcherService) : this()
+        IKimiTerminalWatcherService kimiTerminalWatcherService,
+        CodeBuddyMonitorViewModel? codeBuddyMonitorViewModel = null,
+        ICodeBuddyMonitorService? codeBuddyMonitorService = null,
+        IClaudeCodeWatcherService? claudeCodeWatcherService = null) : this()
     {
         _trayService = trayService;
         _claudeSchedulerViewModel = claudeSchedulerViewModel;
         _claudeSchedulerService = claudeSchedulerService;
         _globalHotkeyService = globalHotkeyService;
         _kimiTerminalWatcherService = kimiTerminalWatcherService;
+        _codeBuddyMonitorViewModel = codeBuddyMonitorViewModel;
+        _codeBuddyMonitorService = codeBuddyMonitorService;
+        _claudeCodeWatcherService = claudeCodeWatcherService;
         InitializeViewModel(viewModel);
 
         Loaded += (_, _) =>
@@ -71,7 +81,11 @@ public partial class MainWindow : Window
             // 注册全局热键 Ctrl + Alt + A：任何窗口下一键激活 Kimi 并执行审批
             _globalHotkeyService?.Register(this, async () =>
             {
-                if (_kimiTerminalWatcherService != null)
+                if (_claudeCodeWatcherService != null && _claudeCodeWatcherService.IsWatching)
+                {
+                    await _claudeCodeWatcherService.QuickApproveAsync();
+                }
+                else if (_kimiTerminalWatcherService != null)
                 {
                     await _kimiTerminalWatcherService.QuickApproveAsync();
                 }
@@ -225,23 +239,86 @@ public partial class MainWindow : Window
         OpenClaudeSchedulerWindow();
     }
 
+    /// <summary>
+    /// 打开独立的 CodeBuddy CN 监控与自动重试配置子窗口。
+    /// </summary>
+    public void OpenCodeBuddyMonitorWindow()
+    {
+        if (_codeBuddyMonitorViewModel == null)
+        {
+            return;
+        }
+
+        if (_codeBuddyWindow == null || !_codeBuddyWindow.IsLoaded)
+        {
+            _codeBuddyMonitorViewModel.RefreshWindows();
+            _codeBuddyWindow = new CodeBuddyMonitorWindow(_codeBuddyMonitorViewModel)
+            {
+                Owner = this
+            };
+            _codeBuddyWindow.Closed += (_, _) => _codeBuddyWindow = null;
+            _codeBuddyWindow.Show();
+        }
+        else
+        {
+            _codeBuddyWindow.WindowState = WindowState.Normal;
+            _codeBuddyWindow.Activate();
+        }
+    }
+
+    private void OpenCodeBuddyMonitorButton_Click(object sender, RoutedEventArgs e)
+    {
+        OpenCodeBuddyMonitorWindow();
+    }
+
     protected override void OnClosing(CancelEventArgs e)
     {
+        var runningTasks = new System.Collections.Generic.List<string>();
+
+        if (_claudeCodeWatcherService != null && _claudeCodeWatcherService.IsWatching)
+        {
+            runningTasks.Add("Claude Code 自动审批守护");
+        }
+        if (_kimiTerminalWatcherService != null && _kimiTerminalWatcherService.IsWatching)
+        {
+            runningTasks.Add("Kimi 自动审批守护");
+        }
         if (_claudeSchedulerService != null && _claudeSchedulerService.IsRunning)
         {
-            var result = MessageBox.Show(
-                "Claude 终端定时任务正在运行中。\n\n• 点击【是 (Yes)】：最小化到右下角系统托盘继续守护运行\n• 点击【否 (No)】：直接退出程序并终止定时任务",
-                "定时任务运行中",
-                MessageBoxButton.YesNoCancel,
-                MessageBoxImage.Question);
+            runningTasks.Add("CLI 终端定时调度任务");
+        }
+        if (_codeBuddyMonitorService != null && _codeBuddyMonitorService.IsRunning)
+        {
+            runningTasks.Add("CodeBuddy 5小时限额监控");
+        }
 
-            if (result == MessageBoxResult.Yes)
+        if (runningTasks.Count > 0)
+        {
+            // 若主界面的 Antigravity 监控也在同步运行，一并展示在状态胶囊中便于全局知情
+            if (_viewModel != null && _viewModel.IsRunning)
+            {
+                runningTasks.Add("Antigravity 自动确认监控");
+            }
+
+            var dialog = new CloseConfirmDialog(runningTasks);
+            if (IsVisible && WindowState != WindowState.Minimized)
+            {
+                dialog.Owner = this;
+                dialog.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            }
+            else
+            {
+                dialog.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            }
+            dialog.ShowDialog();
+
+            if (dialog.SelectedAction == CloseConfirmAction.MinimizeToTray)
             {
                 e.Cancel = true;
                 _trayService?.MinimizeToTray();
                 return;
             }
-            else if (result == MessageBoxResult.Cancel)
+            else if (dialog.SelectedAction == CloseConfirmAction.Cancel)
             {
                 e.Cancel = true;
                 return;
@@ -255,7 +332,9 @@ public partial class MainWindow : Window
     protected override void OnStateChanged(EventArgs e)
     {
         base.OnStateChanged(e);
-        if (WindowState == WindowState.Minimized && _claudeSchedulerService != null && _claudeSchedulerService.IsRunning)
+        var bgRunning = (_claudeSchedulerService != null && _claudeSchedulerService.IsRunning) || (_codeBuddyMonitorService != null && _codeBuddyMonitorService.IsRunning) || (_claudeCodeWatcherService != null && _claudeCodeWatcherService.IsWatching) || (_kimiTerminalWatcherService != null && _kimiTerminalWatcherService.IsWatching);
+
+        if (WindowState == WindowState.Minimized && bgRunning)
         {
             _trayService?.MinimizeToTray();
         }

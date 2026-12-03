@@ -50,6 +50,10 @@ public interface IAppRelaunchService
     /// </summary>
     /// <param name="profile">监控目标档案（使用其 ExePath 与 DebugPort）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="extraArguments">可选保留的原有用户启动参数（例如 --disable-quic）。</param>
     /// <returns>就绪的调试端口号；超时未就绪返回 null（应用可能仍在启动中）。</returns>
-    Task<int?> LaunchWithDebugPortAsync(AppTargetProfile profile, CancellationToken cancellationToken);
+    Task<int?> LaunchWithDebugPortAsync(
+        AppTargetProfile profile,
+        CancellationToken cancellationToken,
+        string? extraArguments = null);
 }

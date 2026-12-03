@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using AntigravityAutomation.Models;
 using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.System.Console;
@@ -32,11 +33,84 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
     private readonly ITerminalFinderService _terminalFinder;
 
     private const uint DefaultHumanIdleThresholdMs = 2500;
+    private const uint GENERIC_READ = 0x80000000;
+    private const uint GENERIC_WRITE = 0x40000000;
+    private const uint FILE_SHARE_READ = 0x00000001;
+    private const uint FILE_SHARE_WRITE = 0x00000002;
+    private const uint OPEN_EXISTING = 3;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
 
     public TerminalInjectionService(ILoggingService loggingService, ITerminalFinderService terminalFinder)
     {
         _loggingService = loggingService ?? throw new ArgumentNullException(nameof(loggingService));
         _terminalFinder = terminalFinder ?? throw new ArgumentNullException(nameof(terminalFinder));
+    }
+
+    public bool IsWorkstationLocked(out string reason)
+    {
+        reason = string.Empty;
+        try
+        {
+            var fg = PInvoke.GetForegroundWindow();
+            if (fg.IsNull)
+            {
+                reason = "当前无用户交互前台窗口（系统处于锁屏或安全桌面）";
+                return true;
+            }
+
+            PInvoke.GetWindowThreadProcessId(fg, out var fgPid);
+            string title;
+            unsafe
+            {
+                Span<char> buffer = stackalloc char[256];
+                fixed (char* p = buffer)
+                {
+                    int len = PInvoke.GetWindowText(fg, p, buffer.Length);
+                    title = len > 0 ? new string(p, 0, len).Trim() : string.Empty;
+                }
+            }
+
+            if (title.Contains("锁屏", StringComparison.OrdinalIgnoreCase) ||
+                title.Contains("Lock Screen", StringComparison.OrdinalIgnoreCase) ||
+                title.Contains("Default Lock", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = $"当前前台为锁屏界面 \"{title}\" (PID:{fgPid})";
+                return true;
+            }
+
+            if (fgPid > 0)
+            {
+                try
+                {
+                    using var proc = Process.GetProcessById((int)fgPid);
+                    if (proc.ProcessName.Equals("LockApp", StringComparison.OrdinalIgnoreCase) ||
+                        proc.ProcessName.Equals("LogonUI", StringComparison.OrdinalIgnoreCase))
+                    {
+                        reason = $"当前前台为系统锁屏进程 {proc.ProcessName}.exe (PID:{fgPid})";
+                        return true;
+                    }
+                }
+                catch
+                {
+                    // 忽略无权限访问的系统进程
+                }
+            }
+        }
+        catch
+        {
+            // 保守按未锁屏处理，交由后续焦点校验兜底
+        }
+
+        return false;
     }
 
     public bool FocusWindow(IntPtr hwnd)
@@ -60,31 +134,66 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
 
     #region 最佳实践 1：后台无打扰静默注入 (Zero Focus Stealing)
 
-    public async Task<bool> InjectOptionSilentlyAsync(IntPtr hwnd, int processId, int optionNumber, bool clearPrefix = false)
+    public async Task<bool> InjectOptionSilentlyAsync(
+        IntPtr hwnd,
+        int processId,
+        int optionNumber,
+        bool clearPrefix = false,
+        bool skipIdleWait = false,
+        TargetCliType? targetCli = null,
+        Func<string, bool>? consoleBufferVerifier = null)
     {
         const string step = "后台静默注入";
         var clearNote = clearPrefix ? " [附带前缀退格清理]" : "";
         _loggingService.LogInfo($"正在尝试【后台无打扰静默注入】选项 [{optionNumber}]{clearNote} (PID: {processId}, HWND: {hwnd})...", step);
 
+        // 后台静默注入（Zero Focus Stealing）完全不抢夺前台焦点，无需打扰前台其它程序！
+        // 锁屏时无需避让键鼠；仅在未锁屏且目标终端恰好是当前前台活动窗口时，稍作输入冲突避让。
+        if (!skipIdleWait && !IsWorkstationLocked(out _))
+        {
+            var fg = (IntPtr)PInvoke.GetForegroundWindow();
+            if (fg == hwnd && IsForegroundWindowInImeOrEditingMode())
+            {
+                await WaitForHumanCentricIdleAsync(hwnd, idleThresholdMs: 800, CancellationToken.None);
+            }
+        }
+
         bool consoleInjected = false;
         char optChar = (char)('0' + optionNumber);
         ushort vkDigit = (ushort)(0x30 + optionNumber);
 
-        // 1. 穿透探测并定位目标进程及子进程树中的控制台进程（如 kimi.exe、powershell.exe、cmd.exe）
-        var candidatePids = _terminalFinder.FindConsoleProcessIds(processId);
-        foreach (var pid in candidatePids)
+        // 1. 穿透探测并定位目标进程及子进程树中的控制台进程（含 Windows Terminal -Embedding 跨树 CLI 兼容）
+        var (directPids, crossTreePids) = _terminalFinder.ResolveConsoleTargets(processId, targetCli);
+        foreach (var pid in directPids)
         {
             if (TryWriteConsoleInputKey(pid, optChar, vkDigit, clearPrefix, pressEnter: true))
             {
                 consoleInjected = true;
-                _loggingService.LogInfo($"✓ [控制台原生输入通道] 成功向目标进程 (PID: {pid}) 写入选项 '{optionNumber}' 与回车确认 (零夺焦模式)", step);
+                _loggingService.LogInfo($"✓ [控制台原生输入通道] 成功向目标进程 (PID: {pid}) 写入选项 '{optionNumber}' 与回车确认 (零夺焦/锁屏兼容模式)", step);
                 break;
             }
         }
 
-        // 2. 双保险：若顶层窗口句柄有效，同时向窗口句柄直接异步投递 Win32 消息 (WM_KEYDOWN + WM_CHAR + WM_KEYUP)
+        // 若目标为 Windows Terminal COM (-Embedding) 托管导致进程树内无控制台子进程，
+        // 则按缓冲区校验规则向匹配的独立 CLI 进程（如 claude.exe / kimi.exe）写入 ConDrv 控制台输入（锁屏同样生效）
+        if (!consoleInjected && crossTreePids.Count > 0)
+        {
+            var verifiedCrossPids = SelectVerifiedCrossTreeConsolePids(crossTreePids, consoleBufferVerifier, step);
+            foreach (var pid in verifiedCrossPids)
+            {
+                if (TryWriteConsoleInputKey(pid, optChar, vkDigit, clearPrefix, pressEnter: true))
+                {
+                    consoleInjected = true;
+                    _loggingService.LogInfo($"✓ [控制台原生输入通道·COM跨树穿透] 成功向独立 CLI 控制台进程 (PID: {pid}) 写入选项 '{optionNumber}' 与回车确认 (零夺焦/锁屏兼容模式)", step);
+                    break;
+                }
+            }
+        }
+
+        // 2. 双保险：若控制台原生通道未能写入且顶层窗口句柄有效，向窗口句柄直接异步投递 Win32 消息 (WM_KEYDOWN + WM_CHAR + WM_KEYUP)
+        //    注意：当控制台原生通道已成功写入时不再叠加 PostMessage，避免同一个提示收到双份按键。
         bool postSuccess = false;
-        if (hwnd != IntPtr.Zero && PInvoke.IsWindow((HWND)hwnd))
+        if (!consoleInjected && hwnd != IntPtr.Zero && PInvoke.IsWindow((HWND)hwnd))
         {
             try
             {
@@ -102,21 +211,42 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
         return consoleInjected || postSuccess;
     }
 
-    public async Task<bool> InjectCommandSilentlyAsync(IntPtr hwnd, int processId, string commandText, bool pressEnter)
+    public async Task<bool> InjectCommandSilentlyAsync(
+        IntPtr hwnd,
+        int processId,
+        string commandText,
+        bool pressEnter,
+        TargetCliType? targetCli = null)
     {
         const string step = "后台指令静默注入";
         _loggingService.LogInfo($"正在尝试【后台无打扰静默注入】指令 \"{commandText}\" (PID: {processId}, 回车: {pressEnter})...", step);
 
-        bool consoleInjected = false;
-        var candidatePids = _terminalFinder.FindConsoleProcessIds(processId);
+        // 锁屏状态下无人输入，直接跳过键鼠避峰等待；未锁屏时遵循避峰守卫
+        if (!IsWorkstationLocked(out _))
+        {
+            await WaitForHumanCentricIdleAsync(hwnd, DefaultHumanIdleThresholdMs, CancellationToken.None);
+        }
 
-        foreach (var pid in candidatePids)
+        bool consoleInjected = false;
+        var (directPids, crossTreePids) = _terminalFinder.ResolveConsoleTargets(processId, targetCli);
+
+        foreach (var pid in directPids)
         {
             if (TryWriteConsoleInputCommand(pid, commandText, pressEnter))
             {
                 consoleInjected = true;
-                _loggingService.LogInfo($"✓ [控制台原生输入通道] 成功向目标进程 (PID: {pid}) 写入指令文本与回车 (零夺焦模式)", step);
+                _loggingService.LogInfo($"✓ [控制台原生输入通道] 成功向目标进程 (PID: {pid}) 写入指令文本与回车 (零夺焦/锁屏兼容模式)", step);
                 break;
+            }
+        }
+
+        if (!consoleInjected && crossTreePids.Count == 1)
+        {
+            var pid = crossTreePids[0];
+            if (TryWriteConsoleInputCommand(pid, commandText, pressEnter))
+            {
+                consoleInjected = true;
+                _loggingService.LogInfo($"✓ [控制台原生输入通道·COM跨树穿透] 成功向独立 CLI 控制台进程 (PID: {pid}) 写入指令文本与回车 (零夺焦/锁屏兼容模式)", step);
             }
         }
 
@@ -139,125 +269,297 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
         return consoleInjected;
     }
 
-    private bool TryWriteConsoleInputKey(int targetPid, char c, ushort vk, bool clearPrefix, bool pressEnter)
+    public async Task<bool> InjectEnterSilentlyAsync(IntPtr hwnd, int processId, TargetCliType? targetCli = null)
     {
-        try
-        {
-            PInvoke.FreeConsole();
-            if (!PInvoke.AttachConsole((uint)targetPid))
-            {
-                return false;
-            }
+        const string step = "后台回车静默注入";
+        _loggingService.LogInfo($"正在尝试【后台无打扰静默注入】回车确认键 (PID: {processId}, HWND: {hwnd})...", step);
 
+        bool consoleInjected = false;
+        var (directPids, crossTreePids) = _terminalFinder.ResolveConsoleTargets(processId, targetCli);
+        foreach (var pid in directPids)
+        {
+            if (TryWriteConsoleInputKey(pid, '\r', (ushort)VIRTUAL_KEY.VK_RETURN, clearPrefix: false, pressEnter: false))
+            {
+                consoleInjected = true;
+                _loggingService.LogInfo($"✓ [控制台原生输入通道] 成功向目标进程 (PID: {pid}) 写入回车按键 (零夺焦/锁屏兼容模式)", step);
+                break;
+            }
+        }
+
+        if (!consoleInjected && crossTreePids.Count == 1)
+        {
+            var pid = crossTreePids[0];
+            if (TryWriteConsoleInputKey(pid, '\r', (ushort)VIRTUAL_KEY.VK_RETURN, clearPrefix: false, pressEnter: false))
+            {
+                consoleInjected = true;
+                _loggingService.LogInfo($"✓ [控制台原生输入通道·COM跨树穿透] 成功向独立 CLI 控制台进程 (PID: {pid}) 写入回车按键 (零夺焦/锁屏兼容模式)", step);
+            }
+        }
+
+        bool postSuccess = false;
+        if (!consoleInjected && hwnd != IntPtr.Zero && PInvoke.IsWindow((HWND)hwnd))
+        {
             try
             {
-                var hStdin = PInvoke.GetStdHandle(STD_HANDLE.STD_INPUT_HANDLE);
-                if (hStdin.IsNull || (IntPtr)hStdin == new IntPtr(-1))
+                PostSingleKey(hwnd, '\r', (ushort)VIRTUAL_KEY.VK_RETURN);
+                postSuccess = true;
+                _loggingService.LogInfo($"✓ [Win32消息队列通道] 已向窗口 (HWND: {hwnd}) 异步投递回车按键消息", step);
+            }
+            catch (Exception ex)
+            {
+                _loggingService.LogWarning($"PostSingleKey 回车异常: {ex.Message}", step);
+            }
+        }
+
+        await Task.Yield();
+        return consoleInjected || postSuccess;
+    }
+
+    /// <summary>
+    /// 对 Windows Terminal (-Embedding) 场景下跨进程树找到的独立 CLI 进程做精准归属校验：
+    /// 1. 优先返回控制台屏幕缓冲区直接命中阻断提示（consoleBufferVerifier == true）的进程；
+    /// 2. 若系统仅存在唯一 1 个匹配 CLI 进程且缓冲区未能读取到文本（如 ConPTY 特殊渲染），仍允许尝试投递并由上层闭环复检确认；
+    /// 3. 若存在多个 CLI 实例且无法从缓冲区唯一区分，宁可跳过跨树投递也不误打其他终端。
+    /// </summary>
+    private List<int> SelectVerifiedCrossTreeConsolePids(
+        IReadOnlyList<int> crossTreePids,
+        Func<string, bool>? consoleBufferVerifier,
+        string step)
+    {
+        var verified = new List<int>();
+        if (crossTreePids.Count == 0)
+        {
+            return verified;
+        }
+
+        if (consoleBufferVerifier != null)
+        {
+            foreach (var pid in crossTreePids)
+            {
+                var buf = TerminalTextExtractor.ExtractTextFromConsoleApi(pid);
+                if (!string.IsNullOrWhiteSpace(buf) && consoleBufferVerifier(buf))
+                {
+                    verified.Add(pid);
+                }
+            }
+
+            if (verified.Count > 0)
+            {
+                return verified;
+            }
+        }
+
+        if (crossTreePids.Count == 1)
+        {
+            verified.Add(crossTreePids[0]);
+        }
+        else
+        {
+            _loggingService.LogInfo(
+                $"[后台静默注入] 检测到多个独立 CLI 进程 ({string.Join(",", crossTreePids)}) 且控制台缓冲区未能唯一匹配当前阻断提示，跳过跨树静默投递以避免误投。",
+                step);
+        }
+
+        return verified;
+    }
+
+    private bool TryWriteConsoleInputKey(int targetPid, char c, ushort vk, bool clearPrefix, bool pressEnter)
+    {
+        lock (TerminalTextExtractor.ConsoleAttachLock)
+        {
+            try
+            {
+                PInvoke.FreeConsole();
+                if (!PInvoke.AttachConsole((uint)targetPid))
                 {
                     return false;
                 }
 
-                var records = new List<INPUT_RECORD>();
-
-                // 若需要清理前缀脏字符（如误打入的 'c' 或方向键残余）：发送 4 次退格
-                if (clearPrefix)
+                IntPtr openedConIn = IntPtr.Zero;
+                try
                 {
-                    for (int i = 0; i < 4; i++)
+                    // 优先直接打开 CONIN$，避免 WinExe 无标准输入句柄导致 GetStdHandle 返回 0
+                    IntPtr hStdinRaw = CreateFileW(
+                        "CONIN$",
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        IntPtr.Zero,
+                        OPEN_EXISTING,
+                        0,
+                        IntPtr.Zero);
+
+                    HANDLE hStdin;
+                    if (hStdinRaw != IntPtr.Zero && hStdinRaw != new IntPtr(-1))
                     {
-                        records.AddRange(CreateKeyRecords('\b', (ushort)VIRTUAL_KEY.VK_BACK));
+                        openedConIn = hStdinRaw;
+                        hStdin = (HANDLE)hStdinRaw;
                     }
-                }
-
-                // 写入目标按键（按下 + 抬起）
-                records.AddRange(CreateKeyRecords(c, vk));
-
-                // 写入回车确认（按下 + 抬起）
-                if (pressEnter)
-                {
-                    records.AddRange(CreateKeyRecords('\r', (ushort)VIRTUAL_KEY.VK_RETURN));
-                }
-
-                var arr = records.ToArray();
-                unsafe
-                {
-                    fixed (INPUT_RECORD* pRecords = arr)
+                    else
                     {
-                        uint written;
-                        bool ok = PInvoke.WriteConsoleInput(hStdin, pRecords, (uint)arr.Length, &written);
-                        return ok && written > 0;
+                        hStdin = PInvoke.GetStdHandle(STD_HANDLE.STD_INPUT_HANDLE);
+                        if (hStdin.IsNull || (IntPtr)hStdin == new IntPtr(-1))
+                        {
+                            return false;
+                        }
                     }
+
+                    // 1. 若需要清理前缀脏字符：发送 4 次退格后短暂留白
+                    if (clearPrefix)
+                    {
+                        var bsRecords = new List<INPUT_RECORD>(8);
+                        for (int i = 0; i < 4; i++)
+                        {
+                            bsRecords.AddRange(CreateKeyRecords('\b', (ushort)VIRTUAL_KEY.VK_BACK));
+                        }
+                        if (!WriteConsoleRecords(hStdin, bsRecords.ToArray()))
+                        {
+                            return false;
+                        }
+                        Thread.Sleep(35);
+                    }
+
+                    // 2. 写入目标按键（按下 + 抬起）
+                    if (!WriteConsoleRecords(hStdin, CreateKeyRecords(c, vk)))
+                    {
+                        return false;
+                    }
+
+                    // 3. 写入回车确认（与选项键间隔 40ms，匹配 Ink/Node raw-mode TUI 读取节奏）
+                    if (pressEnter)
+                    {
+                        Thread.Sleep(40);
+                        if (!WriteConsoleRecords(hStdin, CreateKeyRecords('\r', (ushort)VIRTUAL_KEY.VK_RETURN)))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+                finally
+                {
+                    if (openedConIn != IntPtr.Zero && openedConIn != new IntPtr(-1))
+                    {
+                        PInvoke.CloseHandle((HANDLE)openedConIn);
+                    }
+                    PInvoke.FreeConsole();
                 }
             }
-            finally
+            catch (Exception ex)
             {
-                PInvoke.FreeConsole();
+                _loggingService.LogWarning($"TryWriteConsoleInputKey 异常 (PID: {targetPid}): {ex.Message}", "后台静默注入");
+                return false;
             }
-        }
-        catch (Exception ex)
-        {
-            _loggingService.LogWarning($"TryWriteConsoleInputKey 异常 (PID: {targetPid}): {ex.Message}", "后台静默注入");
-            return false;
         }
     }
 
     private bool TryWriteConsoleInputCommand(int targetPid, string commandText, bool pressEnter)
     {
-        try
+        lock (TerminalTextExtractor.ConsoleAttachLock)
         {
-            PInvoke.FreeConsole();
-            if (!PInvoke.AttachConsole((uint)targetPid))
-            {
-                return false;
-            }
-
             try
             {
-                var hStdin = PInvoke.GetStdHandle(STD_HANDLE.STD_INPUT_HANDLE);
-                if (hStdin.IsNull || (IntPtr)hStdin == new IntPtr(-1))
+                PInvoke.FreeConsole();
+                if (!PInvoke.AttachConsole((uint)targetPid))
                 {
                     return false;
                 }
 
-                var records = new List<INPUT_RECORD>();
-                if (!string.IsNullOrEmpty(commandText))
+                IntPtr openedConIn = IntPtr.Zero;
+                try
                 {
-                    foreach (var c in commandText)
+                    IntPtr hStdinRaw = CreateFileW(
+                        "CONIN$",
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        IntPtr.Zero,
+                        OPEN_EXISTING,
+                        0,
+                        IntPtr.Zero);
+
+                    HANDLE hStdin;
+                    if (hStdinRaw != IntPtr.Zero && hStdinRaw != new IntPtr(-1))
                     {
-                        ushort vk = 0;
-                        if (c >= '0' && c <= '9') vk = (ushort)(0x30 + (c - '0'));
-                        else if (c == '\r' || c == '\n') vk = (ushort)VIRTUAL_KEY.VK_RETURN;
-                        else if (c == '\b') vk = (ushort)VIRTUAL_KEY.VK_BACK;
-                        else vk = (ushort)PInvoke.VkKeyScan(c);
-
-                        records.AddRange(CreateKeyRecords(c, vk));
+                        openedConIn = hStdinRaw;
+                        hStdin = (HANDLE)hStdinRaw;
                     }
-                }
-
-                if (pressEnter)
-                {
-                    records.AddRange(CreateKeyRecords('\r', (ushort)VIRTUAL_KEY.VK_RETURN));
-                }
-
-                var arr = records.ToArray();
-                unsafe
-                {
-                    fixed (INPUT_RECORD* pRecords = arr)
+                    else
                     {
-                        uint written;
-                        bool ok = PInvoke.WriteConsoleInput(hStdin, pRecords, (uint)arr.Length, &written);
-                        return ok && written > 0;
+                        hStdin = PInvoke.GetStdHandle(STD_HANDLE.STD_INPUT_HANDLE);
+                        if (hStdin.IsNull || (IntPtr)hStdin == new IntPtr(-1))
+                        {
+                            return false;
+                        }
                     }
+
+                    var records = new List<INPUT_RECORD>();
+                    if (!string.IsNullOrEmpty(commandText))
+                    {
+                        foreach (var c in commandText)
+                        {
+                            ushort vk = 0;
+                            if (c >= '0' && c <= '9') vk = (ushort)(0x30 + (c - '0'));
+                            else if (c == '\r' || c == '\n') vk = (ushort)VIRTUAL_KEY.VK_RETURN;
+                            else if (c == '\b') vk = (ushort)VIRTUAL_KEY.VK_BACK;
+                            else
+                            {
+                                short vkScan = PInvoke.VkKeyScan(c);
+                                // VkKeyScan 对中文等 Unicode 字符返回 -1 (0xFFFF)，此时 wVirtualKeyCode 必须设为 0 以纯 Unicode 字符写入控制台；
+                                // 对 ASCII 字符仅取低 8 位虚拟键码（高 8 位为 Shift/Ctrl 修饰标志）。
+                                vk = (vkScan != -1 && (vkScan & 0xFF) != 0xFF) ? (ushort)(vkScan & 0xFF) : (ushort)0;
+                            }
+
+                            records.AddRange(CreateKeyRecords(c, vk));
+                        }
+                    }
+
+                    if (records.Count > 0 && !WriteConsoleRecords(hStdin, records.ToArray()))
+                    {
+                        return false;
+                    }
+
+                    if (pressEnter)
+                    {
+                        if (records.Count > 0)
+                        {
+                            Thread.Sleep(40);
+                        }
+                        if (!WriteConsoleRecords(hStdin, CreateKeyRecords('\r', (ushort)VIRTUAL_KEY.VK_RETURN)))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return records.Count > 0 || pressEnter;
+                }
+                finally
+                {
+                    if (openedConIn != IntPtr.Zero && openedConIn != new IntPtr(-1))
+                    {
+                        PInvoke.CloseHandle((HANDLE)openedConIn);
+                    }
+                    PInvoke.FreeConsole();
                 }
             }
-            finally
+            catch (Exception ex)
             {
-                PInvoke.FreeConsole();
+                _loggingService.LogWarning($"TryWriteConsoleInputCommand 异常 (PID: {targetPid}): {ex.Message}", "后台指令静默注入");
+                return false;
             }
         }
-        catch (Exception ex)
+    }
+
+    private static bool WriteConsoleRecords(HANDLE hStdin, INPUT_RECORD[] arr)
+    {
+        if (arr.Length == 0) return true;
+        unsafe
         {
-            _loggingService.LogWarning($"TryWriteConsoleInputCommand 异常 (PID: {targetPid}): {ex.Message}", "后台指令静默注入");
-            return false;
+            fixed (INPUT_RECORD* pRecords = arr)
+            {
+                uint written;
+                bool ok = PInvoke.WriteConsoleInput(hStdin, pRecords, (uint)arr.Length, &written);
+                return ok && written > 0;
+            }
         }
     }
 
@@ -328,12 +630,9 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
 
     public uint GetLastInputElapsedMilliseconds()
     {
-        var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
-        if (PInvoke.GetLastInputInfo(ref lii))
-        {
-            return (uint)Environment.TickCount - lii.dwTime;
-        }
-        return uint.MaxValue;
+        // 统一委托 UserIdleGuard：API 失败时保守返回 0（视为"用户刚操作"），
+        // 并做合成输入污染补偿，绝不返回 uint.MaxValue 造成静默永久放行。
+        return UserIdleGuard.GetEffectiveIdleMilliseconds(_loggingService);
     }
 
     public bool IsForegroundWindowInImeOrEditingMode()
@@ -344,52 +643,34 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
             return false;
         }
 
+        // 核心修正：仅当用户最近有实际键盘/鼠标操作（1000ms内）时，才可能真正处于打字状态。
+        // 若用户已离开键盘超过 1 秒，绝不可能处于“正在打字”或“选词中”，杜绝中文输入法常驻模式造成的无限死锁。
+        var idleMs = GetLastInputElapsedMilliseconds();
+        if (idleMs > 1000)
+        {
+            return false;
+        }
+
         var threadId = PInvoke.GetWindowThreadProcessId(fg, out _);
         if (threadId == 0)
         {
             return false;
         }
 
-        // 1. 通过 GetGUIThreadInfo 检查是否有活动光标在进行文本编辑
+        // 1. 通过 GetGUIThreadInfo 检查是否有活动光标在进行文本编辑或菜单拖拽
         var gui = new GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
         if (PInvoke.GetGUIThreadInfo(threadId, ref gui))
         {
-            // 若存在有效 Caret 光标且具有实际尺寸，说明用户当前正处于输入框编辑状态
+            if (!gui.hwndMenuOwner.IsNull || !gui.hwndMoveSize.IsNull)
+            {
+                return true;
+            }
+
             if (!gui.hwndCaret.IsNull &&
                 (gui.rcCaret.right > gui.rcCaret.left || gui.rcCaret.bottom > gui.rcCaret.top))
             {
                 return true;
             }
-
-            // 若有菜单正在打开或处于拖动移动状态
-            if (!gui.hwndMenuOwner.IsNull || !gui.hwndMoveSize.IsNull)
-            {
-                return true;
-            }
-        }
-
-        // 2. 检查前台活动窗口的输入法 (IME) 上下文是否打开（正在打字或候选词输入）
-        try
-        {
-            var hImc = PInvoke.ImmGetContext(fg);
-            if (!hImc.IsNull)
-            {
-                try
-                {
-                    if (PInvoke.ImmGetOpenStatus(hImc))
-                    {
-                        return true;
-                    }
-                }
-                finally
-                {
-                    PInvoke.ImmReleaseContext(fg, hImc);
-                }
-            }
-        }
-        catch
-        {
-            // 忽略非标准窗口的 IMM 检查异常
         }
 
         return false;
@@ -398,43 +679,39 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
     public async Task WaitForHumanCentricIdleAsync(IntPtr targetHwnd, uint idleThresholdMs = DefaultHumanIdleThresholdMs, CancellationToken cancellationToken = default)
     {
         const string step = "避峰协议";
-        var currentFg = (IntPtr)PInvoke.GetForegroundWindow();
-        if (currentFg == targetHwnd)
-        {
-            // 目标终端本身已处于前台活动状态，无需避让
-            return;
-        }
-
         int round = 0;
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            // 1. 检查物理键盘鼠标闲置时间（彻底废除 1.2 秒强制超时限制！）
-            var idleMs = GetLastInputElapsedMilliseconds();
+        const int maxRounds = 40; // 最多避让 4 秒（40 * 100ms），绝不允许无限期死挂
 
-            // 2. 检查前台是否处于文本光标编辑或 IME 候选词输入中
+        while (!cancellationToken.IsCancellationRequested && round < maxRounds)
+        {
+            var idleMs = GetLastInputElapsedMilliseconds();
             bool isImeOrEditing = IsForegroundWindowInImeOrEditingMode();
 
-            // 只有当连续闲置时长达到人类安全认知线（>=2500ms），且不在 IME 选词中，才允许安全切入
             if (idleMs >= idleThresholdMs && !isImeOrEditing)
             {
                 if (round > 0)
                 {
-                    _loggingService.LogInfo($"✓ [深度避峰通过] 用户连续闲置 {idleMs}ms (>= {idleThresholdMs}ms) 且非输入法选词，安全切入时机成熟！", step);
+                    _loggingService.LogInfo($"✓ [深度避峰通过] 用户连续闲置 {idleMs}ms (>= {idleThresholdMs}ms)，安全切入时机成熟！", step);
                 }
                 return;
             }
 
-            if (round % 10 == 0) // 每 1 秒记录一次避让日志，避免刷屏
+            if (round % 10 == 0)
             {
                 var reason = isImeOrEditing
-                    ? "检测到前台窗口处于中文输入法(IME)选词或文本编辑状态"
+                    ? "检测到前台窗口处于文本编辑活跃状态"
                     : $"用户键鼠操作活跃中 (距上次操作仅 {idleMs}ms < 阈值 {idleThresholdMs}ms)";
 
-                _loggingService.LogInfo($"[深度避峰挂起] {reason}，守护程序无限期静默避让中，绝不强行夺焦破门...", step);
+                _loggingService.LogInfo($"[深度避峰挂起] {reason}，守护程序静默避让中 (第 {round / 10 + 1}/4 秒)...", step);
             }
 
             round++;
             await Task.Delay(100, cancellationToken);
+        }
+
+        if (round >= maxRounds)
+        {
+            _loggingService.LogInfo($"[避峰协议] 已达到最大避让窗口上限 (4s)，安全转入无冲突执行通道。", step);
         }
     }
 
@@ -442,7 +719,14 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
 
     #region 前台激活与焦点恢复兜底模式
 
-    public async Task<bool> InjectOptionAsync(IntPtr hwnd, int processId, int optionNumber, bool restorePreviousFocus = false, bool clearPrefix = false)
+    public async Task<bool> InjectOptionAsync(
+        IntPtr hwnd,
+        int processId,
+        int optionNumber,
+        bool restorePreviousFocus = false,
+        bool clearPrefix = false,
+        bool skipIdleWait = false,
+        CancellationToken cancellationToken = default)
     {
         const string step = "前台选项注入";
 
@@ -452,25 +736,42 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
             return false;
         }
 
-        var previousForeground = (IntPtr)PInvoke.GetForegroundWindow();
-        var shouldRestore = restorePreviousFocus &&
-                            previousForeground != IntPtr.Zero &&
-                            previousForeground != hwnd &&
-                            PInvoke.IsWindow((HWND)previousForeground) &&
-                            IsRestorableWindow(previousForeground);
-
-        // 核心保障：建立物理光标安全作用域（杜绝坐标漂移至 (0,0) 与多屏 DPI 虚拟化失真）
-        using var cursorScope = SafeCursorManager.BeginScope(_loggingService, forceRestorePosition: shouldRestore, restoreForeground: false);
+        if (IsWorkstationLocked(out var lockReason))
+        {
+            _loggingService.LogWarning($"[前台选项注入] 检测到系统处于锁屏/安全桌面状态 ({lockReason})，跳过前台抢焦等待解锁或后台通道处理。", step);
+            return false;
+        }
 
         try
         {
-            // 若用户当前在其他工作窗口（如 Notepad++），执行人性化深度避峰挂起等待（彻底废除 1.2 秒硬超时）
-            if (shouldRestore)
+            // 单次深度避峰挂起等待（上层不再重复调用，避免双重 4 秒等待；支持取消令牌随时终止）
+            if (!skipIdleWait)
             {
-                await WaitForHumanCentricIdleAsync(hwnd, DefaultHumanIdleThresholdMs, CancellationToken.None);
+                await WaitForHumanCentricIdleAsync(hwnd, DefaultHumanIdleThresholdMs, cancellationToken);
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return false;
+                }
             }
 
-            var clearNote = clearPrefix ? " [附带前缀退格清理]" : "";
+            if (IsWorkstationLocked(out var postWaitLockReason))
+            {
+                _loggingService.LogWarning($"[前台选项注入] 避峰等待后检测到系统已锁屏 ({postWaitLockReason})，取消前台注入。", step);
+                return false;
+            }
+
+            // 在避峰结束后、切换焦点前再采集原前台窗口与物理光标位置，确保归还焦点准确指向用户当前真实工作窗口
+            var previousForeground = (IntPtr)PInvoke.GetForegroundWindow();
+            var shouldRestore = restorePreviousFocus &&
+                                previousForeground != IntPtr.Zero &&
+                                previousForeground != hwnd &&
+                                PInvoke.IsWindow((HWND)previousForeground) &&
+                                IsRestorableWindow(previousForeground);
+
+            // 核心保障：建立物理光标安全作用域（杜绝坐标漂移至 (0,0) 与多屏 DPI 虚拟化失真）
+            using var cursorScope = SafeCursorManager.BeginScope(_loggingService, forceRestorePosition: shouldRestore, restoreForeground: false);
+
+            var clearNote = clearPrefix ? " [点击客户区 + 前缀退格清理]" : "";
             _loggingService.LogInfo($"正在激活目标终端窗口并注入选项 [{optionNumber}]{clearNote} (PID: {processId}, HWND: {hwnd})...", step);
 
             // 唤醒并置顶目标终端窗口获取焦点
@@ -568,6 +869,10 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
 
             return true;
         }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
         catch (Exception ex)
         {
             _loggingService.LogError($"向目标终端注入选项 {optionNumber} 时发生错误: {ex.Message}", step, ex);
@@ -575,7 +880,7 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
         }
     }
 
-    public async Task<bool> InjectCommandAsync(IntPtr hwnd, int processId, string commandText, bool pressEnter, bool restorePreviousFocus = false)
+    public async Task<bool> InjectCommandAsync(IntPtr hwnd, int processId, string commandText, bool pressEnter, bool restorePreviousFocus = false, bool skipIdleWait = false)
     {
         const string step = "前台CLI指令注入";
 
@@ -597,8 +902,9 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
 
         try
         {
-            if (shouldRestore)
+            if (!skipIdleWait || !IsTargetForegroundWindow(hwnd, processId, out _, out _, out _))
             {
+                // 无条件执行人性化深度避峰挂起等待（理由同 InjectOptionAsync：打字/组词/操作时暂缓注入）
                 await WaitForHumanCentricIdleAsync(hwnd, DefaultHumanIdleThresholdMs, CancellationToken.None);
             }
 
@@ -828,6 +1134,7 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
             dwExtraInfo = 0
         };
 
+        UserIdleGuard.MarkSyntheticInput();
         unsafe
         {
             PInvoke.SendInput(inputs, sizeof(INPUT));
@@ -852,6 +1159,7 @@ public sealed class TerminalInjectionService : ITerminalInjectionService
         inputs[3].type = INPUT_TYPE.INPUT_KEYBOARD;
         inputs[3].Anonymous.ki = new KEYBDINPUT { wVk = VIRTUAL_KEY.VK_CONTROL, wScan = ctrlScan, dwFlags = KEYBD_EVENT_FLAGS.KEYEVENTF_KEYUP };
 
+        UserIdleGuard.MarkSyntheticInput();
         unsafe
         {
             PInvoke.SendInput(inputs, sizeof(INPUT));
