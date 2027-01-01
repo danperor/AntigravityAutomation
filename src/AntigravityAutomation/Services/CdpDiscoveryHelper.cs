@@ -44,6 +44,16 @@ public sealed record CdpDiscoveryResult(
     string DiagnosticMessage);
 
 /// <summary>
+/// 通过 CDP /json/list 枚举到的单个可调试目标描述符（涵盖 page / iframe / webview 等类型）。
+/// </summary>
+public sealed record CdpTargetDescriptor(
+    string Id,
+    string Type,
+    string Title,
+    string Url,
+    string WebSocketDebuggerUrl);
+
+/// <summary>
 /// 目标进程与 CDP 调试端口统一发现助手。
 /// </summary>
 public static class CdpDiscoveryHelper
@@ -415,6 +425,145 @@ public static class CdpDiscoveryHelper
             {
                 return host;
             }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 通过 CDP HTTP 端点 /json/list 枚举目标浏览器当前暴露的全部可调试目标（含 page、跨源 OOPIF iframe、webview 等）。
+    /// 复用禁用系统代理的回环 HttpClient，防止本机代理拦截 127.0.0.1 请求。
+    /// </summary>
+    public static async Task<IReadOnlyList<CdpTargetDescriptor>> ListTargetsAsync(
+        string endpointHost,
+        int port,
+        CancellationToken cancellationToken)
+    {
+        var results = new List<CdpTargetDescriptor>();
+        if (string.IsNullOrWhiteSpace(endpointHost) || port <= 0 || port > 65535)
+        {
+            return results;
+        }
+
+        try
+        {
+            using var response = await LoopbackProbeClient.GetAsync(
+                $"http://{endpointHost}:{port}/json/list",
+                HttpCompletionOption.ResponseContentRead,
+                cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return results;
+            }
+
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                return results;
+            }
+
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return results;
+            }
+
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                var id = item.TryGetProperty("id", out var idElem) && idElem.ValueKind == JsonValueKind.String
+                    ? idElem.GetString() ?? string.Empty
+                    : string.Empty;
+                var type = item.TryGetProperty("type", out var typeElem) && typeElem.ValueKind == JsonValueKind.String
+                    ? typeElem.GetString() ?? string.Empty
+                    : string.Empty;
+                var title = item.TryGetProperty("title", out var titleElem) && titleElem.ValueKind == JsonValueKind.String
+                    ? titleElem.GetString() ?? string.Empty
+                    : string.Empty;
+                var url = item.TryGetProperty("url", out var urlElem) && urlElem.ValueKind == JsonValueKind.String
+                    ? urlElem.GetString() ?? string.Empty
+                    : string.Empty;
+                var wsUrl = item.TryGetProperty("webSocketDebuggerUrl", out var wsElem) && wsElem.ValueKind == JsonValueKind.String
+                    ? wsElem.GetString() ?? string.Empty
+                    : string.Empty;
+
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    results.Add(new CdpTargetDescriptor(id, type, title, url, wsUrl));
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // 查询失败返回空集合，由调用方按瞬态容错处理。
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// 通过 CDP HTTP 端点 /json/version 获取浏览器级 WebSocket 调试地址（用于监听 Target 创建/销毁/导航事件）。
+    /// </summary>
+    public static async Task<string?> GetBrowserWebSocketUrlAsync(
+        string endpointHost,
+        int port,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(endpointHost) || port <= 0 || port > 65535)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var response = await LoopbackProbeClient.GetAsync(
+                $"http://{endpointHost}:{port}/json/version",
+                HttpCompletionOption.ResponseContentRead,
+                cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (doc.RootElement.TryGetProperty("webSocketDebuggerUrl", out var wsElem) &&
+                wsElem.ValueKind == JsonValueKind.String)
+            {
+                var wsUrl = wsElem.GetString();
+                if (!string.IsNullOrWhiteSpace(wsUrl) &&
+                    (wsUrl.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) ||
+                     wsUrl.StartsWith("wss://", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return wsUrl;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // 忽略瞬态错误，返回 null。
         }
 
         return null;

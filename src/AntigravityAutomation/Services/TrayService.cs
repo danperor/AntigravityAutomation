@@ -2,11 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
-using System.Windows.Media;
 using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.UI.Shell;
@@ -15,14 +13,40 @@ using Windows.Win32.UI.WindowsAndMessaging;
 namespace AntigravityAutomation.Services;
 
 /// <summary>
-/// 基于原生 Win32 Shell_NotifyIcon 的系统托盘服务实现。
-/// 零第三方依赖、零命名空间冲突，支持悬停提示动态更新、气泡通知与深色右键菜单。
+/// 基于原生 Win32 Shell_NotifyIcon + TrackPopupMenuEx 的系统托盘服务实现。
+/// 零第三方依赖、零命名空间冲突，支持悬停提示动态更新、气泡通知与稳定可靠的原生右键菜单。
 /// </summary>
 public sealed class TrayService : ITrayService
 {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern uint RegisterWindowMessage(string lpString);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr CreatePopupMenu();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AppendMenuW(IntPtr hMenu, uint uFlags, UIntPtr uIDNewItem, string? lpNewItem);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint TrackPopupMenuEx(IntPtr hMenu, uint uFlags, int x, int y, IntPtr hwnd, IntPtr lptpm);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyMenu(IntPtr hMenu);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EndMenu();
+
+    // Windows 10 1903+ / Windows 11 原生深色右键菜单支持（低版本系统调用失败时静默降级）。
+    [DllImport("uxtheme.dll", EntryPoint = "#135")]
+    private static extern int SetPreferredAppMode(int preferredAppMode);
+
+    [DllImport("uxtheme.dll", EntryPoint = "#136")]
+    private static extern void FlushMenuThemes();
+
+    private const uint WM_NULL = 0x0000;
     private const uint WM_USER = 0x0400;
     private const uint WM_TRAYICON = WM_USER + 1024;
     private const uint TRAY_ICON_ID = 1001;
@@ -30,6 +54,21 @@ public sealed class TrayService : ITrayService
     private const int WM_LBUTTONUP = 0x0202;
     private const int WM_RBUTTONUP = 0x0205;
     private const int WM_LBUTTONDBLCLK = 0x0203;
+
+    private const uint MF_STRING = 0x00000000;
+    private const uint MF_SEPARATOR = 0x00000800;
+
+    private const uint TPM_LEFTALIGN = 0x0000;
+    private const uint TPM_RIGHTBUTTON = 0x0002;
+    private const uint TPM_NONOTIFY = 0x0080;
+    private const uint TPM_RETURNCMD = 0x0100;
+
+    private const uint CmdRestore = 1001;
+    private const uint CmdOpenClaudeScheduler = 1002;
+    private const uint CmdCancelSchedule = 1003;
+    private const uint CmdKimiApproveSession = 1004;
+    private const uint CmdKimiApproveOnce = 1005;
+    private const uint CmdExit = 1099;
 
     private const string DefaultTooltip = "Antigravity 自动确认工具 - 就绪";
 
@@ -49,8 +88,8 @@ public sealed class TrayService : ITrayService
     private bool _isInitialized;
     private bool _isIconAdded;
     private bool _hasShownTrayHint;
+    private bool _isContextMenuOpen;
     private bool _disposed;
-    private ContextMenu? _trayContextMenu;
 
     public TrayService(
         IClaudeSchedulerService schedulerService,
@@ -88,6 +127,9 @@ public sealed class TrayService : ITrayService
         _hwndSource?.AddHook(WndProc);
         _taskbarCreatedMessage = RegisterWindowMessage("TaskbarCreated");
 
+        // 尝试为原生 Win32 托盘右键菜单启用深色主题（Windows 10 1903+ / Windows 11）。
+        TryEnableDarkMenuTheme();
+
         // 提取应用程序默认图标（优先从编译产物 exe 提取嵌入的 ApplicationIcon，无需 System.Drawing.Common 依赖）
         var candidateExe = Path.Combine(AppContext.BaseDirectory, "AntigravityAutomation.exe");
         var exePath = File.Exists(candidateExe) ? candidateExe : Environment.ProcessPath;
@@ -104,11 +146,22 @@ public sealed class TrayService : ITrayService
             _hIcon = PInvoke.LoadIcon(HINSTANCE.Null, PInvoke.IDI_APPLICATION);
         }
 
-        // 构建深色主题托盘右键菜单
-        BuildTrayContextMenu();
-
         // 注册系统托盘图标
         AddNotifyIcon(_lastTooltip);
+    }
+
+    private static void TryEnableDarkMenuTheme()
+    {
+        try
+        {
+            // PreferredAppMode.ForceDark = 2
+            SetPreferredAppMode(2);
+            FlushMenuThemes();
+        }
+        catch
+        {
+            // 低版本 Windows 不支持未文档化 uxtheme 入口时静默忽略，退回默认系统菜单样式。
+        }
     }
 
     public void UpdateTooltip(string tipText)
@@ -216,9 +269,9 @@ public sealed class TrayService : ITrayService
             return;
         }
 
-        if (_trayContextMenu != null && _trayContextMenu.IsOpen)
+        if (_isContextMenuOpen)
         {
-            _trayContextMenu.IsOpen = false;
+            EndMenu();
         }
 
         if (!_mainWindow.ShowInTaskbar)
@@ -323,7 +376,15 @@ public sealed class TrayService : ITrayService
             }
             else if (eventType == WM_RBUTTONUP)
             {
-                ShowContextMenu();
+                // 趁外壳刚刚派发点击消息、前台授权尚在有效期内，立即捕获点击坐标并声明前台权限，
+                // 再异步投递弹出原生菜单，避免在 WndProc 回调内同步阻塞外壳通知。
+                var hasCursorPos = PInvoke.GetCursorPos(out var capturedPos);
+                if (_hwnd != IntPtr.Zero)
+                {
+                    PInvoke.SetForegroundWindow((HWND)_hwnd);
+                }
+                _mainWindow?.Dispatcher.BeginInvoke(() =>
+                    ShowContextMenu(hasCursorPos ? capturedPos : null));
                 handled = true;
             }
         }
@@ -331,96 +392,124 @@ public sealed class TrayService : ITrayService
         return IntPtr.Zero;
     }
 
-    private void ShowContextMenu()
+    /// <summary>
+    /// 使用 Microsoft 官方推荐的 Win32 托盘菜单模式（KB135788）：
+    /// SetForegroundWindow(_hwnd) → TrackPopupMenuEx → PostMessage(_hwnd, WM_NULL)。
+    /// 无论主窗口处于显示、最小化、隐藏至托盘，还是图标位于系统托盘折叠区（^），
+    /// 菜单都不会闪退，且点击菜单外任意位置可稳定自动收起。
+    /// </summary>
+    private void ShowContextMenu(System.Drawing.Point? capturedPos = null)
     {
-        if (_trayContextMenu == null)
+        if (_disposed || _hwnd == IntPtr.Zero || _isContextMenuOpen)
         {
             return;
         }
 
-        PInvoke.SetForegroundWindow((HWND)_hwnd);
-        _trayContextMenu.IsOpen = false;
-        _trayContextMenu.Placement = PlacementMode.MousePoint;
-        _trayContextMenu.IsOpen = true;
-
-        // 主窗口隐藏时，将菜单对应的 Popup 窗口设为前台窗口，确保点击菜单外任意位置可自动收起菜单
-        if (PresentationSource.FromVisual(_trayContextMenu) is HwndSource popupSource)
+        var hMenu = CreatePopupMenu();
+        if (hMenu == IntPtr.Zero)
         {
-            PInvoke.SetForegroundWindow((HWND)popupSource.Handle);
+            return;
+        }
+
+        uint selectedCommand = 0;
+        _isContextMenuOpen = true;
+        try
+        {
+            AppendMenuW(hMenu, MF_STRING, (UIntPtr)CmdRestore, "🖥️ 显示主控制台");
+            AppendMenuW(hMenu, MF_STRING, (UIntPtr)CmdOpenClaudeScheduler, "⏱️ 打开 CLI 终端调度与智能审批");
+            AppendMenuW(hMenu, MF_STRING, (UIntPtr)CmdCancelSchedule, "⏹️ 取消当前定时任务");
+            AppendMenuW(hMenu, MF_SEPARATOR, UIntPtr.Zero, null);
+            AppendMenuW(hMenu, MF_STRING, (UIntPtr)CmdKimiApproveSession, "⚡ 快速批准 Kimi (选项 2: 会话)");
+            AppendMenuW(hMenu, MF_STRING, (UIntPtr)CmdKimiApproveOnce, "⚡ 快速批准 Kimi (选项 1: 单次)");
+            AppendMenuW(hMenu, MF_SEPARATOR, UIntPtr.Zero, null);
+            AppendMenuW(hMenu, MF_STRING, (UIntPtr)CmdExit, "❌ 退出程序");
+
+            System.Drawing.Point cursorPos;
+            if (capturedPos.HasValue)
+            {
+                cursorPos = capturedPos.Value;
+            }
+            else if (!PInvoke.GetCursorPos(out cursorPos))
+            {
+                return;
+            }
+
+            // 关键（KB135788）：先将托盘所属窗口置前再调用 TrackPopupMenuEx，完成后投递 WM_NULL 刷新菜单切换状态。
+            PInvoke.SetForegroundWindow((HWND)_hwnd);
+            selectedCommand = TrackPopupMenuEx(
+                hMenu,
+                TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                cursorPos.X,
+                cursorPos.Y,
+                _hwnd,
+                IntPtr.Zero);
+            PInvoke.PostMessage((HWND)_hwnd, WM_NULL, default, default);
+        }
+        finally
+        {
+            _isContextMenuOpen = false;
+            DestroyMenu(hMenu);
+        }
+
+        if (selectedCommand != 0)
+        {
+            ExecuteContextMenuCommand(selectedCommand);
         }
     }
 
-    private void BuildTrayContextMenu()
+    private void ExecuteContextMenuCommand(uint commandId)
     {
-        var menu = new ContextMenu
+        switch (commandId)
         {
-            Background = new SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#2D2D3F")),
-            Foreground = new SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#E0E0E0")),
-            BorderBrush = new SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#3F3F55")),
-            BorderThickness = new Thickness(1),
-            FontSize = 13
-        };
+            case CmdRestore:
+                RestoreFromTray();
+                break;
 
-        var itemRestore = new MenuItem { Header = "🖥️ 显示主控制台" };
-        itemRestore.Click += (_, _) => RestoreFromTray();
-        menu.Items.Add(itemRestore);
+            case CmdOpenClaudeScheduler:
+                RestoreFromTray();
+                _openClaudeSchedulerAction?.Invoke();
+                break;
 
-        var itemClaude = new MenuItem { Header = "⏱️ 打开 CLI 终端调度与智能审批" };
-        itemClaude.Click += (_, _) =>
-        {
-            RestoreFromTray();
-            _openClaudeSchedulerAction?.Invoke();
-        };
-        menu.Items.Add(itemClaude);
-
-        var itemCancel = new MenuItem { Header = "⏹️ 取消当前定时任务" };
-        itemCancel.Click += (_, _) =>
-        {
-            var toolName = _schedulerService.ActiveConfig?.TargetCliDisplayName ?? "CLI";
-            _schedulerService.CancelSchedule();
-            UpdateTooltip(DefaultTooltip);
-            ShowNotification("已取消定时", $"{toolName} 终端定时任务已中止。");
-        };
-        menu.Items.Add(itemCancel);
-
-        menu.Items.Add(new Separator());
-
-        var itemKimiSession = new MenuItem { Header = "⚡ 快速批准 Kimi (选项 2: 会话)" };
-        itemKimiSession.Click += async (_, _) =>
-        {
-            await _kimiWatcherService.QuickApproveAsync(null, 2);
-        };
-        menu.Items.Add(itemKimiSession);
-
-        var itemKimiOnce = new MenuItem { Header = "⚡ 快速批准 Kimi (选项 1: 单次)" };
-        itemKimiOnce.Click += async (_, _) =>
-        {
-            await _kimiWatcherService.QuickApproveAsync(null, 1);
-        };
-        menu.Items.Add(itemKimiOnce);
-
-        menu.Items.Add(new Separator());
-
-        var itemExit = new MenuItem { Header = "❌ 退出程序" };
-        itemExit.Click += (_, _) =>
-        {
-            if (_trayContextMenu != null)
+            case CmdCancelSchedule:
             {
-                _trayContextMenu.IsOpen = false;
+                var toolName = _schedulerService.ActiveConfig?.TargetCliDisplayName ?? "CLI";
+                _schedulerService.CancelSchedule();
+                UpdateTooltip(DefaultTooltip);
+                ShowNotification("已取消定时", $"{toolName} 终端定时任务已中止。");
+                break;
             }
 
-            if (_exitApplicationAction != null)
-            {
-                _exitApplicationAction.Invoke();
-            }
-            else
-            {
-                System.Windows.Application.Current.Shutdown();
-            }
-        };
-        menu.Items.Add(itemExit);
+            case CmdKimiApproveSession:
+                _ = QuickApproveKimiSafeAsync(2);
+                break;
 
-        _trayContextMenu = menu;
+            case CmdKimiApproveOnce:
+                _ = QuickApproveKimiSafeAsync(1);
+                break;
+
+            case CmdExit:
+                if (_exitApplicationAction != null)
+                {
+                    _exitApplicationAction.Invoke();
+                }
+                else
+                {
+                    System.Windows.Application.Current.Shutdown();
+                }
+                break;
+        }
+    }
+
+    private async Task QuickApproveKimiSafeAsync(int option)
+    {
+        try
+        {
+            await _kimiWatcherService.QuickApproveAsync(null, option);
+        }
+        catch
+        {
+            // 快速批准异常由服务内部记录，避免托盘菜单后台任务触发未观察异常。
+        }
     }
 
     private void OnSchedulerCountdownTick(object? sender, TimeSpan remaining)
@@ -457,6 +546,11 @@ public sealed class TrayService : ITrayService
             return;
         }
         _disposed = true;
+
+        if (_isContextMenuOpen)
+        {
+            EndMenu();
+        }
 
         _schedulerService.CountdownTick -= OnSchedulerCountdownTick;
         _schedulerService.ExecutionCompleted -= OnSchedulerExecutionCompleted;

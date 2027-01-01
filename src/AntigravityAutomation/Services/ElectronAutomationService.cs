@@ -1429,10 +1429,9 @@ public sealed class ElectronAutomationService : IElectronAutomationService
                 var cardFocused = await FocusApprovalCardIfPresentAsync(pageSession);
                 if (cardFocused)
                 {
-                    if (!pageSession.Page.IsClosed)
+                    enterSent = await TrySendEnterKeyAsync(pageSession);
+                    if (enterSent)
                     {
-                        await pageSession.Page.Keyboard.PressAsync("Enter");
-                        enterSent = true;
                         _loggingService.LogInfo("  已通过 Enter 键兜底确认", step);
                     }
                 }
@@ -1465,6 +1464,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
 
         while (!cancellationToken.IsCancellationRequested && !IsStopped)
         {
+            var versionBeforeSync = GetTopologyVersion(session);
             await SyncSessionPagesAsync(session, cancellationToken);
             var pages = GetPageSessionsSnapshot(session);
             if (pages.Length == 0)
@@ -1481,6 +1481,13 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             var coolingCids = GetCoolingDownCascadeIds();
             using var roundCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             SetTopologyCts(session, roundCts);
+            if (GetTopologyVersion(session) != versionBeforeSync)
+            {
+                // 同步页面期间有新的页面/iframe 拓扑变化：跳过本轮无意义的等待器安装，短暂防抖后立即重新同步。
+                ClearTopologyCts(session, roundCts);
+                await Task.Delay(TimeSpan.FromMilliseconds(100), cancellationToken);
+                continue;
+            }
 
             var activeEntries = new List<PageWaitEntry>(pages.Length);
             try
@@ -1537,27 +1544,30 @@ public sealed class ElectronAutomationService : IElectronAutomationService
                     {
                         result = await hit.Task;
                     }
-                    catch (PlaywrightException ex) when (IsTransientNavigationError(ex))
+                    catch (Exception ex) when (IsTransientNavigationError(ex))
                     {
-                        // 单页瞬时导航：本轮停止等待该页，其余页继续挂起
+                        // 单页/单帧瞬时导航：本轮停止等待该视图，其余视图继续挂起
                         continue;
                     }
-                    catch (PlaywrightException ex) when (IsTargetClosedError(ex) || hit.PageSession.Page.IsClosed)
+                    catch (Exception ex) when (IsTargetClosedError(ex) || hit.PageSession.IsClosed)
                     {
                         await RemovePageSessionAsync(session, hit.PageSession);
+                        await CancelPendingWaitersAsync(activeEntries);
                         if (!IsBrowserAlive(session))
                         {
-                            await CancelPendingWaitersAsync(activeEntries);
-                            throw;
+                            if (ex is PlaywrightException)
+                            {
+                                throw;
+                            }
+                            throw new PlaywrightException("CDP 浏览器连接已断开", ex);
                         }
 
-                        await SyncSessionPagesAsync(session, cancellationToken);
-                        if (GetPageSessionsSnapshot(session).Length == 0)
-                        {
-                            await CancelPendingWaitersAsync(activeEntries);
-                            throw;
-                        }
-
+                        // 立即跳出本轮等待，让外层循环重新 SyncSessionPagesAsync 并为任何新重建的 iframe 立即安装等待器（避免等 60 秒心跳）。
+                        break;
+                    }
+                    catch (CdpCommandException)
+                    {
+                        // 单个内嵌 iframe 的非致命协议错误：忽略该帧本轮等待，不中断整会话。
                         continue;
                     }
                     catch (PlaywrightException)
@@ -1680,7 +1690,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             {
                 try
                 {
-                    var sendTask = pageSession.Cdp.SendAsync("Runtime.evaluate", new Dictionary<string, object>
+                    var sendTask = pageSession.SendCdpAsync("Runtime.evaluate", new Dictionary<string, object>
                     {
                         ["expression"] = CancelAllWaitersExpressionJs,
                         ["returnByValue"] = true
@@ -1786,14 +1796,19 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     }
 
     /// <summary>
-    /// 判断 PlaywrightException 是否为页面导航/刷新导致的瞬时错误
+    /// 判断异常是否为页面/iframe 导航或刷新导致的瞬时错误
     /// （执行上下文销毁、框架分离等）。此类错误在页面加载完成后自然恢复，
     /// 不应触发断线重连。
     /// </summary>
-    /// <param name="ex">Playwright 异常。</param>
+    /// <param name="ex">CDP 或 Playwright 异常。</param>
     /// <returns>true 表示为导航类瞬时错误。</returns>
-    private static bool IsTransientNavigationError(PlaywrightException ex)
+    private static bool IsTransientNavigationError(Exception ex)
     {
+        if (ex is not PlaywrightException and not CdpCommandException)
+        {
+            return false;
+        }
+
         var message = ex.Message ?? string.Empty;
         return message.Contains("Execution context was destroyed", StringComparison.OrdinalIgnoreCase)
             || message.Contains("Cannot find object", StringComparison.OrdinalIgnoreCase)
@@ -1802,15 +1817,26 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     }
 
     /// <summary>
-    /// 判断 PlaywrightException 是否为单个页面或 CDP Target 关闭错误。
-    /// 用于在多页面场景下仅移除已关闭页面，保持其余窗口继续监控。
+    /// 判断异常是否为单个页面、iframe 或 CDP Target 关闭错误。
+    /// 用于在多页面/多帧场景下仅移除已关闭视图，保持其余窗口继续监控。
     /// </summary>
-    private static bool IsTargetClosedError(PlaywrightException ex)
+    private static bool IsTargetClosedError(Exception ex)
     {
+        if (ex is CdpTargetClosedException)
+        {
+            return true;
+        }
+
+        if (ex is not PlaywrightException and not CdpCommandException)
+        {
+            return false;
+        }
+
         var message = ex.Message ?? string.Empty;
         return message.Contains("Target closed", StringComparison.OrdinalIgnoreCase)
             || message.Contains("Target page, context or browser has been closed", StringComparison.OrdinalIgnoreCase)
             || message.Contains("Session closed", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("No target with given id", StringComparison.OrdinalIgnoreCase)
             || message.Contains("Target crashed", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -1949,6 +1975,7 @@ public sealed class ElectronAutomationService : IElectronAutomationService
                     session.Browser = browser;
                     session.Context = context;
                     session.CdpPort = cdpPort;
+                    session.CdpEndpointHost = discovery.EndpointHost;
                     session.IsProcessRunning = true;
                     session.StatusHint = $"已通过 {discovery.DiscoverySource} 连接（端口 {cdpPort}）";
                     session.PageOpenedHandler = pageOpenedHandler;
@@ -1960,6 +1987,9 @@ public sealed class ElectronAutomationService : IElectronAutomationService
 
                 context.Page += pageOpenedHandler;
 
+                // 先挂载浏览器级 Target 监听（感知跨源 OOPIF iframe / webview 动态创建、导航与销毁），
+                // 再执行首次全量页面与内嵌帧同步，避免连接窗口期内遗漏新创建的 iframe。
+                await AttachBrowserTargetWatcherAsync(session, cancellationToken);
                 await SyncSessionPagesAsync(session, cancellationToken);
 
                 var pagesSnapshot = GetPageSessionsSnapshot(session);
@@ -1976,8 +2006,13 @@ public sealed class ElectronAutomationService : IElectronAutomationService
                 RaiseStatisticsChanged();
 
                 var pageLabels = string.Join(" | ", pagesSnapshot.Select(FormatPageLabel));
+                var embeddedCount = pagesSnapshot.Count(p => p.IsEmbeddedFrame);
+                var topLevelCount = pagesSnapshot.Length - embeddedCount;
+                var scopeDesc = embeddedCount > 0
+                    ? $"监控 {pagesSnapshot.Length} 个视图（{topLevelCount} 个主页面 + {embeddedCount} 个内嵌 iframe）"
+                    : $"监控 {pagesSnapshot.Length} 个页面";
                 _loggingService.LogInfo(
-                    $"已通过 CDP 连接（端口 {cdpPort}，发现方式：{discovery.DiscoverySource}），监控 {pagesSnapshot.Length} 个页面：[{pageLabels}]（上下文共 {context.Pages.Count} 个页面）",
+                    $"已通过 CDP 连接（端口 {cdpPort}，发现方式：{discovery.DiscoverySource}），{scopeDesc}：[{pageLabels}]（上下文共 {context.Pages.Count} 个页面）",
                     step);
                 RaiseStatusChanged($"[{step}] 已连接（端口 {cdpPort}，{pagesSnapshot.Length}页），监控中");
                 return;
@@ -2020,19 +2055,207 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     }
 
     /// <summary>
-    /// 同步目标会话下的有效页面列表：
-    /// 过滤 DevTools、扩展与空白辅助页（若全被过滤则回退为全部非 DevTools 页面）；
-    /// 自动清理已关闭页面，并为新发现页面创建独立 CDP 会话。
-    /// 单页附加失败不会阻断其余页面的监控。
+    /// 为目标会话挂载浏览器级 CDP Target 监听器（Target.setDiscoverTargets），
+    /// 毫秒级感知跨源 OOPIF iframe / webview 的创建、URL 变更与销毁，触发拓扑重同步。
+    /// 监听失败按降级容错处理（心跳与主页面事件仍会持续重同步）。
+    /// </summary>
+    private async Task AttachBrowserTargetWatcherAsync(TargetSession session, CancellationToken cancellationToken)
+    {
+        string endpointHost;
+        int cdpPort;
+        lock (_resourceLock)
+        {
+            endpointHost = session.CdpEndpointHost;
+            cdpPort = session.CdpPort;
+        }
+
+        if (cdpPort <= 0 || string.IsNullOrWhiteSpace(endpointHost))
+        {
+            return;
+        }
+
+        RawCdpClient? watcher = null;
+        try
+        {
+            var browserWsUrl = await CdpDiscoveryHelper.GetBrowserWebSocketUrlAsync(
+                endpointHost, cdpPort, cancellationToken);
+            if (string.IsNullOrWhiteSpace(browserWsUrl))
+            {
+                return;
+            }
+
+            watcher = await RawCdpClient.ConnectAsync(
+                browserWsUrl, TimeSpan.FromSeconds(5), cancellationToken);
+
+            Action<string, JsonElement?> eventHandler = (method, eventParams) =>
+                HandleBrowserTargetEvent(session, method, eventParams);
+            Action closeHandler = () => SignalTopologyChanged(session);
+
+            watcher.EventReceived += eventHandler;
+            watcher.Closed += closeHandler;
+
+            using var enableCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            enableCts.CancelAfter(TimeSpan.FromSeconds(3));
+            await watcher.SendAsync("Target.setDiscoverTargets", new Dictionary<string, object>
+            {
+                ["discover"] = true
+            }, enableCts.Token);
+
+            lock (_resourceLock)
+            {
+                session.BrowserTargetWatcher = watcher;
+                session.BrowserWatcherEventHandler = eventHandler;
+                session.BrowserWatcherCloseHandler = closeHandler;
+                watcher = null;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _loggingService.LogWarning(
+                $"启用浏览器级 Target 监听失败（将降级为周期性同步内嵌 iframe）：{ex.Message}",
+                session.Profile.Name);
+        }
+        finally
+        {
+            if (watcher is not null)
+            {
+                try { await watcher.DisposeAsync(); } catch { }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 处理浏览器级 Target.targetCreated / targetInfoChanged / targetDestroyed 事件，
+    /// 仅在关注的内嵌 iframe / webview 拓扑真实变化时触发重同步，避免标题/SPA 切换引起无效抖动。
+    /// </summary>
+    private void HandleBrowserTargetEvent(TargetSession session, string method, JsonElement? eventParams)
+    {
+        if (eventParams is null || eventParams.Value.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        var root = eventParams.Value;
+        if (string.Equals(method, "Target.targetDestroyed", StringComparison.Ordinal))
+        {
+            if (root.TryGetProperty("targetId", out var idElem) && idElem.ValueKind == JsonValueKind.String)
+            {
+                var targetId = idElem.GetString();
+                if (!string.IsNullOrWhiteSpace(targetId) && IsTrackedEmbeddedTarget(session, targetId))
+                {
+                    SignalTopologyChanged(session);
+                }
+            }
+            return;
+        }
+
+        if (!string.Equals(method, "Target.targetCreated", StringComparison.Ordinal) &&
+            !string.Equals(method, "Target.targetInfoChanged", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (!root.TryGetProperty("targetInfo", out var info) || info.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        var type = info.TryGetProperty("type", out var tElem) && tElem.ValueKind == JsonValueKind.String
+            ? tElem.GetString() ?? string.Empty
+            : string.Empty;
+        if (!IsEmbeddedFrameTargetType(type))
+        {
+            return;
+        }
+
+        var targetId2 = info.TryGetProperty("targetId", out var tidElem) && tidElem.ValueKind == JsonValueKind.String
+            ? tidElem.GetString() ?? string.Empty
+            : string.Empty;
+        if (string.IsNullOrWhiteSpace(targetId2))
+        {
+            return;
+        }
+
+        var url = info.TryGetProperty("url", out var uElem) && uElem.ValueKind == JsonValueKind.String
+            ? uElem.GetString() ?? string.Empty
+            : string.Empty;
+        var title = info.TryGetProperty("title", out var titleElem) && titleElem.ValueKind == JsonValueKind.String
+            ? titleElem.GetString() ?? string.Empty
+            : string.Empty;
+
+        var supported = IsSupportedEmbeddedFrameUrl(url);
+        PageSession? existing = null;
+        lock (_resourceLock)
+        {
+            foreach (var ps in session.Pages)
+            {
+                if (ps.IsEmbeddedFrame && string.Equals(ps.TargetId, targetId2, StringComparison.Ordinal))
+                {
+                    existing = ps;
+                    break;
+                }
+            }
+
+            if (existing is not null)
+            {
+                existing.Url = url;
+                if (!IsUrlLikeTitle(title, url))
+                {
+                    existing.Title = title;
+                }
+            }
+        }
+
+        if (existing is null)
+        {
+            if (supported)
+            {
+                SignalTopologyChanged(session);
+            }
+        }
+        else if (!supported)
+        {
+            SignalTopologyChanged(session);
+        }
+    }
+
+    private bool IsTrackedEmbeddedTarget(TargetSession session, string targetId)
+    {
+        lock (_resourceLock)
+        {
+            foreach (var ps in session.Pages)
+            {
+                if (ps.IsEmbeddedFrame && string.Equals(ps.TargetId, targetId, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 同步目标会话下的有效视图列表（包含顶层页面与跨源 OOPIF iframe / webview）：
+    /// 过滤 DevTools、扩展与空白辅助页；自动清理已关闭页面/帧，
+    /// 并为新发现的顶层页面（Playwright CDP）及内嵌跨源帧（RawCdpClient 直连）创建独立 CDP 会话。
+    /// 单视图附加失败不会阻断其余视图的监控。
     /// </summary>
     private async Task SyncSessionPagesAsync(TargetSession session, CancellationToken cancellationToken)
     {
         IBrowserContext? context;
         PageSession[] existingSnapshot;
+        string endpointHost;
+        int cdpPort;
         lock (_resourceLock)
         {
             context = session.Context;
             existingSnapshot = session.Pages.ToArray();
+            endpointHost = session.CdpEndpointHost;
+            cdpPort = session.CdpPort;
         }
 
         if (context is null)
@@ -2055,17 +2278,19 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             .ToArray();
 
         var candidateSet = new HashSet<IPage>(candidates);
-        var toRemove = existingSnapshot
-            .Where(ps => ps.Page.IsClosed || !candidateSet.Contains(ps.Page))
+        var toRemoveTopLevel = existingSnapshot
+            .Where(ps => !ps.IsEmbeddedFrame && (ps.Page is null || ps.Page.IsClosed || !candidateSet.Contains(ps.Page)))
             .ToArray();
 
-        foreach (var stale in toRemove)
+        foreach (var stale in toRemoveTopLevel)
         {
             await RemovePageSessionAsync(session, stale);
         }
 
         var trackedPages = new HashSet<IPage>(
-            GetPageSessionsSnapshot(session).Select(ps => ps.Page));
+            GetPageSessionsSnapshot(session)
+                .Where(ps => ps.Page is not null)
+                .Select(ps => ps.Page!));
 
         var newlyAddedLabels = new List<string>();
         foreach (var candidate in candidates)
@@ -2119,7 +2344,8 @@ public sealed class ElectronAutomationService : IElectronAutomationService
                 var pageSession = new PageSession
                 {
                     Page = candidate,
-                    Cdp = cdpSession,
+                    PlaywrightCdp = cdpSession,
+                    TargetType = "page",
                     Title = title ?? string.Empty,
                     Url = candidate.Url ?? string.Empty,
                     CloseHandler = closeHandler
@@ -2145,17 +2371,164 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             }
         }
 
+        // ===== 阶段 B：同步跨源 OOPIF iframe / webview 目标（解决 Antigravity IDE / VS Code Webview 审批不可见问题） =====
+        if (cdpPort > 0 && !string.IsNullOrWhiteSpace(endpointHost))
+        {
+            var allTargets = await CdpDiscoveryHelper.ListTargetsAsync(endpointHost, cdpPort, cancellationToken);
+            var embeddedCandidates = allTargets
+                .Where(t => IsEmbeddedFrameTargetType(t.Type)
+                            && !string.IsNullOrWhiteSpace(t.Id)
+                            && !string.IsNullOrWhiteSpace(t.WebSocketDebuggerUrl)
+                            && IsSupportedEmbeddedFrameUrl(t.Url))
+                .ToArray();
+
+            var liveEmbeddedIds = new HashSet<string>(
+                embeddedCandidates.Select(t => t.Id),
+                StringComparer.Ordinal);
+
+            var currentEmbedded = GetPageSessionsSnapshot(session)
+                .Where(ps => ps.IsEmbeddedFrame)
+                .ToArray();
+
+            foreach (var existingEmb in currentEmbedded)
+            {
+                var missingFromList = allTargets.Count > 0 &&
+                                      (string.IsNullOrWhiteSpace(existingEmb.TargetId) ||
+                                       !liveEmbeddedIds.Contains(existingEmb.TargetId));
+                if (existingEmb.IsClosed || missingFromList)
+                {
+                    await RemovePageSessionAsync(session, existingEmb);
+                }
+            }
+
+            var trackedEmbeddedById = new Dictionary<string, PageSession>(StringComparer.Ordinal);
+            foreach (var ps in GetPageSessionsSnapshot(session))
+            {
+                if (ps.IsEmbeddedFrame && !string.IsNullOrWhiteSpace(ps.TargetId))
+                {
+                    trackedEmbeddedById[ps.TargetId] = ps;
+                }
+            }
+
+            foreach (var target in embeddedCandidates)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (trackedEmbeddedById.TryGetValue(target.Id, out var alreadyTracked))
+                {
+                    alreadyTracked.Url = target.Url;
+                    if (!IsUrlLikeTitle(target.Title, target.Url))
+                    {
+                        alreadyTracked.Title = target.Title;
+                    }
+                    continue;
+                }
+
+                RawCdpClient? rawCdp = null;
+                Action? rawCloseHandler = null;
+                try
+                {
+                    rawCdp = await RawCdpClient.ConnectAsync(
+                        target.WebSocketDebuggerUrl,
+                        TimeSpan.FromSeconds(5),
+                        cancellationToken);
+
+                    rawCloseHandler = () => SignalTopologyChanged(session);
+                    rawCdp.Closed += rawCloseHandler;
+
+                    var pageSession = new PageSession
+                    {
+                        RawCdp = rawCdp,
+                        TargetId = target.Id,
+                        TargetType = target.Type.ToLowerInvariant(),
+                        Title = IsUrlLikeTitle(target.Title, target.Url)
+                            ? string.Empty
+                            : target.Title,
+                        Url = target.Url,
+                        RawCloseHandler = rawCloseHandler
+                    };
+
+                    // iframe 目标在 /json/list 中的 title 常为原始 URL，尝试读取其真实 document.title 提升日志可读性。
+                    if (string.IsNullOrWhiteSpace(pageSession.Title))
+                    {
+                        try
+                        {
+                            var docTitleTask = EvaluateStringViaCdpAsync(pageSession, "document.title || ''");
+                            var completedDocTitle = await Task.WhenAny(
+                                docTitleTask,
+                                Task.Delay(TimeSpan.FromSeconds(2), cancellationToken));
+                            if (completedDocTitle == docTitleTask)
+                            {
+                                var docTitle = await docTitleTask;
+                                if (!string.IsNullOrWhiteSpace(docTitle))
+                                {
+                                    pageSession.Title = docTitle.Trim();
+                                }
+                            }
+                            else
+                            {
+                                ObserveFault(docTitleTask);
+                            }
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch
+                        {
+                            // 读取标题失败不影响接入监控。
+                        }
+                    }
+
+                    lock (_resourceLock)
+                    {
+                        session.Pages.Add(pageSession);
+                        // 只有在 pageSession 正式登记进 session.Pages 后才移交所有权，避免中途取消/异常时泄漏 WebSocket。
+                        rawCdp = null;
+                    }
+
+                    await CleanupLegacyDomAttributesAsync(pageSession);
+                    newlyAddedLabels.Add(FormatPageLabel(pageSession));
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    if (rawCdp is not null)
+                    {
+                        if (rawCloseHandler is not null)
+                        {
+                            try { rawCdp.Closed -= rawCloseHandler; } catch { }
+                        }
+                        try { await rawCdp.DisposeAsync(); } catch { }
+                    }
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    if (rawCdp is not null)
+                    {
+                        if (rawCloseHandler is not null)
+                        {
+                            try { rawCdp.Closed -= rawCloseHandler; } catch { }
+                        }
+                        try { await rawCdp.DisposeAsync(); } catch { }
+                    }
+                    _loggingService.LogWarning(
+                        $"附加内嵌 {target.Type} ({ShortenUrlForDisplay(target.Url)}) 的 CDP 会话失败，已跳过该帧，继续其余视图监控。异常：{ex.Message}",
+                        session.Profile.Name);
+                }
+            }
+        }
+
         if (newlyAddedLabels.Count > 0 && IsSessionConnected(session))
         {
             var totalPages = GetPageSessionsSnapshot(session).Length;
             _loggingService.LogInfo(
-                $"新接入监控页面：[{string.Join(" | ", newlyAddedLabels)}]（当前共监控 {totalPages} 个有效页面）",
+                $"新接入监控视图：[{string.Join(" | ", newlyAddedLabels)}]（当前共监控 {totalPages} 个有效视图）",
                 session.Profile.Name);
         }
     }
 
     /// <summary>
-    /// 从目标会话中移除单个页面，解绑 Close 事件并 best-effort 分离 CDP 会话。
+    /// 从目标会话中移除单个页面或内嵌 iframe，解绑事件并 best-effort 分离/关闭其 CDP 会话。
     /// </summary>
     private async Task RemovePageSessionAsync(TargetSession session, PageSession pageSession)
     {
@@ -2170,19 +2543,127 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             return;
         }
 
-        if (pageSession.CloseHandler is not null)
+        if (pageSession.Page is not null && pageSession.CloseHandler is not null)
         {
             try { pageSession.Page.Close -= pageSession.CloseHandler; } catch { }
             pageSession.CloseHandler = null;
         }
 
-        try
+        if (pageSession.RawCdp is not null && pageSession.RawCloseHandler is not null)
         {
-            var detachTask = pageSession.Cdp.DetachAsync();
-            ObserveFault(detachTask);
-            await Task.WhenAny(detachTask, Task.Delay(TimeSpan.FromSeconds(2)));
+            try { pageSession.RawCdp.Closed -= pageSession.RawCloseHandler; } catch { }
+            pageSession.RawCloseHandler = null;
         }
-        catch { }
+
+        if (pageSession.PlaywrightCdp is not null)
+        {
+            try
+            {
+                var detachTask = pageSession.PlaywrightCdp.DetachAsync();
+                ObserveFault(detachTask);
+                await Task.WhenAny(detachTask, Task.Delay(TimeSpan.FromSeconds(2)));
+            }
+            catch { }
+        }
+
+        if (pageSession.RawCdp is not null)
+        {
+            try
+            {
+                var disposeTask = pageSession.RawCdp.DisposeAsync().AsTask();
+                ObserveFault(disposeTask);
+                await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(2)));
+            }
+            catch { }
+        }
+    }
+
+    private static bool IsEmbeddedFrameTargetType(string? type)
+    {
+        return string.Equals(type, "iframe", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(type, "webview", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 判断内嵌 iframe / webview URL 是否属于目标 IDE / Antigravity 本地或 Webview 视图，
+    /// 避免误接入用户在内置浏览器预览中打开的外部公网页面。
+    /// </summary>
+    private static bool IsSupportedEmbeddedFrameUrl(string? url)
+    {
+        if (IsIgnoredAuxiliaryUrl(url))
+        {
+            return false;
+        }
+
+        var trimmed = url!.Trim();
+        if (trimmed.StartsWith("vscode-webview://", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("vscode-file://", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("app://", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+            (string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (uri.IsLoopback)
+            {
+                return true;
+            }
+
+            var host = uri.Host;
+            if (host.EndsWith(".vscode-webview.net", StringComparison.OrdinalIgnoreCase) ||
+                host.EndsWith(".vscode-cdn.net", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsUrlLikeTitle(string? title, string? url)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return true;
+        }
+
+        var trimmed = title.Trim();
+        if (string.Equals(trimmed, url, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Chromium /json/list 与 Target 事件对 iframe 的 title 常返回 HTML 转义后的原始 URL（含 &amp;）。
+        if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("vscode-webview://", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("vscode-file://", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var decoded = System.Net.WebUtility.HtmlDecode(trimmed);
+        return string.Equals(decoded, url, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ShortenUrlForDisplay(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = url.Trim();
+        var queryIdx = trimmed.IndexOf('?');
+        var display = queryIdx > 0 && trimmed.Length > 80
+            ? trimmed.Substring(0, queryIdx)
+            : trimmed;
+        return display.Length > 100 ? display.Substring(0, 97) + "..." : display;
     }
 
     private static bool IsDevToolsOrExtensionUrl(string? url)
@@ -2267,7 +2748,16 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     {
         lock (_resourceLock)
         {
+            session.TopologyVersion++;
             try { session.TopologyCts?.Cancel(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private long GetTopologyVersion(TargetSession session)
+    {
+        lock (_resourceLock)
+        {
+            return session.TopologyVersion;
         }
     }
 
@@ -2302,6 +2792,9 @@ public sealed class ElectronAutomationService : IElectronAutomationService
         IBrowser? browserToClose;
         IBrowserContext? contextToDetach;
         EventHandler<IPage>? pageOpenedHandler;
+        RawCdpClient? browserWatcherToDispose;
+        Action<string, JsonElement?>? browserWatcherEventHandler;
+        Action? browserWatcherCloseHandler;
         PageSession[] pagesToDetach;
 
         lock (_resourceLock)
@@ -2310,18 +2803,38 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             browserToClose = session.Browser;
             contextToDetach = session.Context;
             pageOpenedHandler = session.PageOpenedHandler;
+            browserWatcherToDispose = session.BrowserTargetWatcher;
+            browserWatcherEventHandler = session.BrowserWatcherEventHandler;
+            browserWatcherCloseHandler = session.BrowserWatcherCloseHandler;
             pagesToDetach = session.Pages.ToArray();
 
             session.Playwright = null;
             session.Browser = null;
             session.Context = null;
             session.PageOpenedHandler = null;
+            session.BrowserTargetWatcher = null;
+            session.BrowserWatcherEventHandler = null;
+            session.BrowserWatcherCloseHandler = null;
             session.TopologyCts = null;
             session.Pages.Clear();
             session.IsConnected = false;
             session.CdpPort = 0;
+            session.CdpEndpointHost = "127.0.0.1";
             session.IsProcessRunning = false;
             session.StatusHint = string.Empty;
+        }
+
+        if (browserWatcherToDispose is not null)
+        {
+            if (browserWatcherEventHandler is not null)
+            {
+                try { browserWatcherToDispose.EventReceived -= browserWatcherEventHandler; } catch { }
+            }
+            if (browserWatcherCloseHandler is not null)
+            {
+                try { browserWatcherToDispose.Closed -= browserWatcherCloseHandler; } catch { }
+            }
+            try { await browserWatcherToDispose.DisposeAsync(); } catch { }
         }
 
         if (contextToDetach is not null && pageOpenedHandler is not null)
@@ -2331,12 +2844,24 @@ public sealed class ElectronAutomationService : IElectronAutomationService
 
         foreach (var ps in pagesToDetach)
         {
-            if (ps.CloseHandler is not null)
+            if (ps.Page is not null && ps.CloseHandler is not null)
             {
                 try { ps.Page.Close -= ps.CloseHandler; } catch { }
                 ps.CloseHandler = null;
             }
-            try { await ps.Cdp.DetachAsync(); } catch { }
+            if (ps.RawCdp is not null && ps.RawCloseHandler is not null)
+            {
+                try { ps.RawCdp.Closed -= ps.RawCloseHandler; } catch { }
+                ps.RawCloseHandler = null;
+            }
+            if (ps.PlaywrightCdp is not null)
+            {
+                try { await ps.PlaywrightCdp.DetachAsync(); } catch { }
+            }
+            if (ps.RawCdp is not null)
+            {
+                try { await ps.RawCdp.DisposeAsync(); } catch { }
+            }
         }
 
         if (raiseStatistics)
@@ -2398,16 +2923,16 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     }
 
     /// <summary>
-    /// 通过指定页面的原始 CDP 通道执行 Runtime.evaluate（returnByValue）。
+    /// 通过指定页面或内嵌 iframe 的原始 CDP 通道执行 Runtime.evaluate（returnByValue）。
     /// </summary>
     private static async Task<JsonElement?> EvaluateViaCdpAsync(
         PageSession pageSession,
         string expression,
         bool awaitPromise = false)
     {
-        if (pageSession.Page.IsClosed)
+        if (pageSession.IsClosed)
         {
-            throw new PlaywrightException("目标页面已关闭");
+            throw new CdpTargetClosedException("目标页面已关闭");
         }
 
         var args = new Dictionary<string, object>
@@ -2420,22 +2945,37 @@ public sealed class ElectronAutomationService : IElectronAutomationService
             args["awaitPromise"] = true;
         }
 
-        var sendTask = pageSession.Cdp.SendAsync("Runtime.evaluate", args);
         JsonElement? response;
         if (awaitPromise)
         {
-            response = await sendTask;
+            response = await pageSession.SendCdpAsync("Runtime.evaluate", args);
         }
         else
         {
             // 非等待器的即时求值加 8 秒硬超时，避免单个冻结/隐藏页面卡死整个监控循环。
-            var completed = await Task.WhenAny(sendTask, Task.Delay(TimeSpan.FromSeconds(8)));
-            if (completed != sendTask)
+            if (pageSession.RawCdp is not null)
             {
-                ObserveFault(sendTask);
-                return null;
+                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                try
+                {
+                    response = await pageSession.RawCdp.SendAsync("Runtime.evaluate", args, timeoutCts.Token);
+                }
+                catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+                {
+                    return null;
+                }
             }
-            response = await sendTask;
+            else
+            {
+                var sendTask = pageSession.SendCdpAsync("Runtime.evaluate", args);
+                var completed = await Task.WhenAny(sendTask, Task.Delay(TimeSpan.FromSeconds(8)));
+                if (completed != sendTask)
+                {
+                    ObserveFault(sendTask);
+                    return null;
+                }
+                response = await sendTask;
+            }
         }
 
         if (response is null)
@@ -2449,6 +2989,70 @@ public sealed class ElectronAutomationService : IElectronAutomationService
         }
 
         return response.Value;
+    }
+
+    /// <summary>
+    /// 向指定视图发送 Enter 键兜底确认（顶层页面走 Playwright Keyboard，内嵌 iframe 优先走 CDP Input.dispatchKeyEvent 并带 DOM 事件回退）。
+    /// </summary>
+    private static async Task<bool> TrySendEnterKeyAsync(PageSession pageSession)
+    {
+        if (pageSession.IsClosed)
+        {
+            return false;
+        }
+
+        if (pageSession.Page is not null)
+        {
+            await pageSession.Page.Keyboard.PressAsync("Enter");
+            return true;
+        }
+
+        if (pageSession.RawCdp is not null)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                await pageSession.RawCdp.SendAsync("Input.dispatchKeyEvent", new Dictionary<string, object>
+                {
+                    ["type"] = "rawKeyDown",
+                    ["key"] = "Enter",
+                    ["code"] = "Enter",
+                    ["windowsVirtualKeyCode"] = 13,
+                    ["nativeVirtualKeyCode"] = 13,
+                    ["text"] = "\r",
+                    ["unmodifiedText"] = "\r"
+                }, cts.Token);
+                await pageSession.RawCdp.SendAsync("Input.dispatchKeyEvent", new Dictionary<string, object>
+                {
+                    ["type"] = "keyUp",
+                    ["key"] = "Enter",
+                    ["code"] = "Enter",
+                    ["windowsVirtualKeyCode"] = 13,
+                    ["nativeVirtualKeyCode"] = 13
+                }, cts.Token);
+                return true;
+            }
+            catch
+            {
+                const string dispatchEnterJs =
+                    "(function(){" +
+                        "var t = document.activeElement || document.body;" +
+                        "if (!t) return false;" +
+                        "var init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };" +
+                        "t.dispatchEvent(new KeyboardEvent('keydown', init));" +
+                        "t.dispatchEvent(new KeyboardEvent('keypress', init));" +
+                        "t.dispatchEvent(new KeyboardEvent('keyup', init));" +
+                        "return true;" +
+                    "})();";
+                var res = await EvaluateViaCdpAsync(pageSession, dispatchEnterJs);
+                return res is not null
+                    && res.Value.TryGetProperty("result", out var r)
+                    && r.TryGetProperty("value", out var v)
+                    && v.ValueKind == JsonValueKind.True;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -2547,9 +3151,9 @@ public sealed class ElectronAutomationService : IElectronAutomationService
 
                 lastEmptyResult = result;
             }
-            catch (PlaywrightException ex) when (IsTransientNavigationError(ex) || IsTargetClosedError(ex) || pageSession.Page.IsClosed)
+            catch (Exception ex) when (IsTransientNavigationError(ex) || IsTargetClosedError(ex) || pageSession.IsClosed)
             {
-                if (IsTargetClosedError(ex) || pageSession.Page.IsClosed)
+                if (IsTargetClosedError(ex) || pageSession.IsClosed)
                 {
                     await RemovePageSessionAsync(session, pageSession);
                 }
@@ -3128,21 +3732,61 @@ public sealed class ElectronAutomationService : IElectronAutomationService
     }
 
     /// <summary>
-    /// 单个浏览器页面的监控上下文，承载页面实例、直连 CDP 会话及展示元数据。
+    /// 单个浏览器视图（顶层页面或跨源 OOPIF iframe / webview）的监控上下文，
+    /// 统一封装 Playwright CDP 会话与原生 RawCdpClient 会话。
     /// </summary>
     private sealed class PageSession
     {
-        public required IPage Page { get; init; }
-        public required ICDPSession Cdp { get; init; }
+        public IPage? Page { get; init; }
+        public ICDPSession? PlaywrightCdp { get; init; }
+        public RawCdpClient? RawCdp { get; init; }
+        public string? TargetId { get; init; }
+        public string TargetType { get; init; } = "page";
         public string Title { get; set; } = string.Empty;
         public string Url { get; set; } = string.Empty;
         public EventHandler<IPage>? CloseHandler { get; set; }
-        public string DisplayLabel => string.IsNullOrWhiteSpace(Title) ? Url : Title;
+        public Action? RawCloseHandler { get; set; }
+
+        public bool IsEmbeddedFrame => Page is null;
+
+        public bool IsClosed => Page is not null
+            ? Page.IsClosed
+            : (RawCdp is null || RawCdp.IsClosed);
+
+        public string DisplayLabel
+        {
+            get
+            {
+                var baseLabel = !string.IsNullOrWhiteSpace(Title)
+                    ? Title
+                    : ShortenUrlForDisplay(Url);
+                if (string.IsNullOrWhiteSpace(baseLabel))
+                {
+                    baseLabel = "(无标题)";
+                }
+                return IsEmbeddedFrame ? $"[{TargetType}] {baseLabel}" : baseLabel;
+            }
+        }
+
+        public Task<JsonElement?> SendCdpAsync(string method, Dictionary<string, object> args)
+        {
+            if (PlaywrightCdp is not null)
+            {
+                return PlaywrightCdp.SendAsync(method, args);
+            }
+
+            if (RawCdp is not null)
+            {
+                return RawCdp.SendAsync(method, args);
+            }
+
+            throw new CdpTargetClosedException("CDP 会话已关闭");
+        }
     }
 
     /// <summary>
     /// 单个监控目标的会话状态。承载该目标的档案、Playwright 资源引用、
-    /// 多页面上下文列表、连接状态、CDP 端口与确认计数。
+    /// 多页面与内嵌 iframe 上下文列表、连接状态、CDP 端口与确认计数。
     /// 所有字段的读写均在 ElectronAutomationService._resourceLock 内进行。
     /// </summary>
     private sealed class TargetSession
@@ -3159,7 +3803,16 @@ public sealed class ElectronAutomationService : IElectronAutomationService
         /// <summary>CDP 浏览器默认上下文。</summary>
         public IBrowserContext? Context;
 
-        /// <summary>当前附加监控的全部有效页面会话列表。</summary>
+        /// <summary>浏览器级 CDP Target 监听器（感知跨源 iframe / webview 动态变化）。</summary>
+        public RawCdpClient? BrowserTargetWatcher;
+
+        /// <summary>浏览器级 Target 事件处理器引用，断线时解绑。</summary>
+        public Action<string, JsonElement?>? BrowserWatcherEventHandler;
+
+        /// <summary>浏览器级 Target 监听器断线事件处理器引用。</summary>
+        public Action? BrowserWatcherCloseHandler;
+
+        /// <summary>当前附加监控的全部有效视图会话列表（顶层页面 + 内嵌跨源 iframe / webview）。</summary>
         public readonly List<PageSession> Pages = new();
 
         /// <summary>上下文页面新增通知事件处理器。</summary>
@@ -3168,8 +3821,14 @@ public sealed class ElectronAutomationService : IElectronAutomationService
         /// <summary>当前等待轮的页面拓扑变化取消令牌。</summary>
         public CancellationTokenSource? TopologyCts;
 
+        /// <summary>拓扑变化单调递增版本号（防止同步窗口期内事件竞态丢失）。</summary>
+        public long TopologyVersion;
+
         /// <summary>当前连接的 CDP 调试端口号；未连接时为 0。</summary>
         public int CdpPort;
+
+        /// <summary>当前连接的 CDP 回环主机（"127.0.0.1" 或 "[::1]"）。</summary>
+        public string CdpEndpointHost = "127.0.0.1";
 
         /// <summary>是否已通过 CDP 连接到目标应用。</summary>
         public bool IsConnected;
